@@ -18,11 +18,9 @@
 //! sync with the provider's current name on every save.
 //!
 //! A swappable [`Store`] trait lets tests substitute an in-memory backend.
-//! The production [`EnvFileStore`] consults the OS keychain once per missing
-//! entry and migrates any hit into the `.env`, so installs from a pre-`.env`
-//! release keep their keys without user action.
 
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
@@ -216,49 +214,33 @@ fn write_env_file(path: &Path, entries: &BTreeMap<String, StoredSecret>) -> Resu
 }
 
 // ---------------------------------------------------------------------------
-// Production store (.env file) + legacy keychain fallback.
+// Production store (.env file).
 
 /// The `.env` file store. Entries are read once at construction and held in
 /// memory; every `set` rewrites the whole file.
 struct EnvFileStore {
     path: PathBuf,
     entries: Mutex<BTreeMap<String, StoredSecret>>,
-    /// Pre-`.env` releases kept keys in the OS keychain; a miss here falls
-    /// back to it and copies any hit into the file (one-time migration).
-    legacy: Option<Box<dyn Store>>,
 }
 
 impl EnvFileStore {
     /// Production store: `.env` beside the running binary (i.e. beside
-    /// `settings.json`), keychain as migration fallback.
+    /// `settings.json`).
     fn production() -> Self {
-        Self::new(
-            crate::settings::exe_dir().join(".env"),
-            Some(Box::new(KeyringStore)),
-        )
+        Self::new(crate::settings::exe_dir().join(".env"))
     }
 
-    fn new(path: PathBuf, legacy: Option<Box<dyn Store>>) -> Self {
+    fn new(path: PathBuf) -> Self {
         Self {
             entries: Mutex::new(read_env_file(&path)),
             path,
-            legacy,
         }
     }
 }
 
 impl Store for EnvFileStore {
     fn set(&self, entry_id: &str, secret: &str) -> Result<(), String> {
-        let name = env_name(entry_id)?;
-        let mut entries = self.entries.lock().unwrap();
-        entries.insert(
-            name,
-            StoredSecret {
-                value: secret.to_string(),
-                label: None,
-            },
-        );
-        write_env_file(&self.path, &entries)
+        self.set_labeled(entry_id, secret, "")
     }
 
     fn set_labeled(&self, entry_id: &str, secret: &str, label: &str) -> Result<(), String> {
@@ -282,60 +264,11 @@ impl Store for EnvFileStore {
                 return None;
             }
         };
-        if let Some(secret) = self.entries.lock().unwrap().get(&name) {
-            return Some(secret.value.clone());
-        }
-        let value = self.legacy.as_ref()?.get(entry_id)?;
-        // Migrate the keychain hit into the file; if the write fails, the key
-        // still works for this run and the migration retries next start.
-        if let Err(e) = self.set(entry_id, &value) {
-            eprintln!("[artefact] could not migrate {entry_id} into the .env file: {e}");
-        }
-        Some(value)
-    }
-}
-
-/// The keyring service name. Only consulted as the legacy migration fallback.
-const SERVICE: &str = "artefact-cataloguer";
-
-/// Legacy OS-keychain store (Windows Credential Manager / macOS Keychain /
-/// Linux keyutils). Kept only so a pre-`.env` install's keys migrate on
-/// first load; remove together with the `keyring` dependency once the
-/// migration window closes.
-struct KeyringStore;
-
-/// True if a keyring error represents "no such entry" (the expected case).
-/// Matched via the `Display` representation rather than
-/// `keyring::Error::NoEntry` directly — the error enum's exact path/variant
-/// has shifted across keyring versions, but its displayed text ("No matching
-/// entry" / "No entry found" / similar) has stayed stable, and
-/// string-matching degrades gracefully if the variant is renamed again.
-fn is_no_entry_error(e: &keyring::Error) -> bool {
-    let msg = format!("{e}").to_ascii_lowercase();
-    msg.contains("no matching entry")
-        || msg.contains("no entry")
-        || msg.contains("not found")
-        || msg.contains("doesn't exist")
-}
-
-impl Store for KeyringStore {
-    fn set(&self, entry_id: &str, secret: &str) -> Result<(), String> {
-        keyring::Entry::new(SERVICE, entry_id)
-            .and_then(|e| e.set_password(secret))
-            .map_err(|e| e.to_string())
-    }
-
-    fn get(&self, entry_id: &str) -> Option<String> {
-        match keyring::Entry::new(SERVICE, entry_id).and_then(|e| e.get_password()) {
-            Ok(s) => Some(s),
-            Err(e) if is_no_entry_error(&e) => None,
-            Err(e) => {
-                // Swallow non-NoEntry failures so a flaky backend degrades
-                // gracefully (the provider reads as "missing key").
-                eprintln!("[artefact] keychain read failed for {entry_id}: {e}");
-                None
-            }
-        }
+        self.entries
+            .lock()
+            .unwrap()
+            .get(&name)
+            .map(|s| s.value.clone())
     }
 }
 
@@ -372,18 +305,20 @@ fn with_store<R>(f: impl FnOnce(&dyn Store) -> R) -> R {
 /// to clear. Production code never calls this.
 #[cfg(test)]
 pub fn set_store_for_tests(store: Option<Box<dyn Store>>) {
+    // A backend swap invalidates the session write-cache: the new store may
+    // not hold secrets the cache thinks are already written.
+    if let Ok(mut guard) = LAST_WRITTEN.lock() {
+        guard.take();
+    }
     *TEST_STORE.lock().unwrap() = store;
 }
 
-/// Test-only: an env-file store rooted at an explicit directory, with the
-/// standard legacy keychain fallback. The live probe targets the debug
-/// build's settings directory, which differs from the test binary's exe dir.
+/// Test-only: an env-file store rooted at an explicit directory. The live
+/// probe targets the debug build's settings directory, which differs from
+/// the test binary's exe dir.
 #[cfg(test)]
 pub fn store_for_dir(dir: &Path) -> Box<dyn Store> {
-    Box::new(EnvFileStore::new(
-        dir.join(".env"),
-        Some(Box::new(KeyringStore)),
-    ))
+    Box::new(EnvFileStore::new(dir.join(".env")))
 }
 
 /// Persist a key with the provider's display name as its comment line. `Err`
@@ -410,6 +345,25 @@ pub fn scrub(settings: &mut Value) {
     scrub_array(settings, "embeddingProviders", embedding_entry_id);
 }
 
+/// The last secret written per entry id this session. The in-memory settings
+/// carry rehydrated keys, so without this cache every save re-wrote every key
+/// to the store — a stall whenever the store was slow. Idempotent saves (the
+/// common case) skip the write.
+static LAST_WRITTEN: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+
+fn should_write_secret(entry_id: &str, key: &str) -> bool {
+    let mut guard = match LAST_WRITTEN.lock() {
+        Ok(g) => g,
+        Err(_) => return true,
+    };
+    let map = guard.get_or_insert_with(HashMap::new);
+    if map.get(entry_id).map(|last| last.as_str()) == Some(key) {
+        return false;
+    }
+    map.insert(entry_id.to_string(), key.to_string());
+    true
+}
+
 fn scrub_array(settings: &mut Value, array_key: &str, entry_id: impl Fn(&str) -> String) {
     let Some(arr) = settings.get_mut(array_key).and_then(Value::as_array_mut) else {
         return;
@@ -430,6 +384,14 @@ fn scrub_array(settings: &mut Value, array_key: &str, entry_id: impl Fn(&str) ->
             .and_then(Value::as_str)
             .unwrap_or_default();
         let entry_id = entry_id(id);
+        // Skip the store write when this exact secret was already written
+        // this session (the common case: rehydrated keys saved back unchanged).
+        if !should_write_secret(&entry_id, key) {
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("apiKey".to_string(), Value::String(String::new()));
+            }
+            continue;
+        }
         match set_key_labeled(&entry_id, key, name) {
             Ok(()) => {
                 if let Some(obj) = entry.as_object_mut() {
@@ -495,8 +457,8 @@ fn rehydrate_array(settings: &mut Value, array_key: &str, entry_id: impl Fn(&str
 }
 
 // ---------------------------------------------------------------------------
-// Tests run against injected stores or temp files; the real `.env` and OS
-// keychain are never touched.
+// Tests run against injected stores or temp files; the real `.env` file is
+// never touched.
 
 #[cfg(test)]
 mod tests {
@@ -516,12 +478,6 @@ mod tests {
     impl MemoryStore {
         fn new() -> Self {
             Self(Mutex::new(HashMap::new()))
-        }
-
-        fn with_entry(entry_id: &str, secret: &str) -> Self {
-            let mut map = HashMap::new();
-            map.insert(entry_id.to_string(), secret.to_string());
-            Self(Mutex::new(map))
         }
     }
 
@@ -677,12 +633,12 @@ mod tests {
     fn env_file_round_trips_across_instances() {
         let path = temp_env_path("roundtrip");
         {
-            let store = EnvFileStore::new(path.clone(), None);
+            let store = EnvFileStore::new(path.clone());
             store.set("chat::p1", "sk-abc").unwrap();
         }
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("CHAT__P1=\"sk-abc\""), "raw file: {text}");
-        let reloaded = EnvFileStore::new(path, None);
+        let reloaded = EnvFileStore::new(path);
         assert_eq!(reloaded.get("chat::p1").as_deref(), Some("sk-abc"));
     }
 
@@ -691,7 +647,7 @@ mod tests {
         let path = temp_env_path("escape");
         let tricky = "a\"b\\c=d#e";
         {
-            let store = EnvFileStore::new(path.clone(), None);
+            let store = EnvFileStore::new(path.clone());
             store.set("embedding::e1", tricky).unwrap();
         }
         let text = fs::read_to_string(&path).unwrap();
@@ -699,14 +655,14 @@ mod tests {
             text.contains("EMBEDDING__E1=\"a\\\"b\\\\c=d#e\""),
             "raw file: {text}"
         );
-        let reloaded = EnvFileStore::new(path, None);
+        let reloaded = EnvFileStore::new(path);
         assert_eq!(reloaded.get("embedding::e1").as_deref(), Some(tricky));
     }
 
     #[test]
     fn env_file_missing_file_reads_empty_and_set_creates_it() {
         let path = temp_env_path("missing");
-        let store = EnvFileStore::new(path.clone(), None);
+        let store = EnvFileStore::new(path.clone());
         assert_eq!(store.get("chat::p1"), None);
         store.set("chat::p1", "sk-new").unwrap();
         assert!(path.exists());
@@ -720,7 +676,7 @@ mod tests {
             "# artefact header\n\nGARBAGE LINE WITHOUT EQUALS\nCHAT__P1=\"sk-ok\"\n",
         )
         .unwrap();
-        let store = EnvFileStore::new(path, None);
+        let store = EnvFileStore::new(path);
         assert_eq!(store.get("chat::p1").as_deref(), Some("sk-ok"));
         assert_eq!(store.get("chat::absent"), None);
     }
@@ -729,25 +685,8 @@ mod tests {
     fn env_file_reads_unquoted_hand_edits() {
         let path = temp_env_path("unquoted");
         fs::write(&path, "CHAT__P1=sk-bare\n").unwrap();
-        let store = EnvFileStore::new(path, None);
+        let store = EnvFileStore::new(path);
         assert_eq!(store.get("chat::p1").as_deref(), Some("sk-bare"));
-    }
-
-    #[test]
-    fn env_file_migrates_a_legacy_keychain_entry() {
-        let path = temp_env_path("legacy");
-        let store = EnvFileStore::new(
-            path.clone(),
-            Some(Box::new(MemoryStore::with_entry("chat::p1", "sk-old"))),
-        );
-        assert_eq!(store.get("chat::p1").as_deref(), Some("sk-old"));
-        // The hit was persisted into the file…
-        assert!(fs::read_to_string(&path)
-            .unwrap()
-            .contains("CHAT__P1=\"sk-old\""));
-        // …so a fresh instance reads it without the legacy store.
-        let reloaded = EnvFileStore::new(path, None);
-        assert_eq!(reloaded.get("chat::p1").as_deref(), Some("sk-old"));
     }
 
     #[cfg(unix)]
@@ -755,7 +694,7 @@ mod tests {
     fn env_file_is_owner_only_on_unix() {
         use std::os::unix::fs::PermissionsExt;
         let path = temp_env_path("perms");
-        let store = EnvFileStore::new(path.clone(), None);
+        let store = EnvFileStore::new(path.clone());
         store.set("chat::p1", "sk-abc").unwrap();
         let mode = fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
@@ -765,7 +704,7 @@ mod tests {
     fn env_file_comment_carries_the_provider_name() {
         let path = temp_env_path("comment");
         {
-            let store = EnvFileStore::new(path.clone(), None);
+            let store = EnvFileStore::new(path.clone());
             store
                 .set_labeled("chat::p1", "sk-abc", "GLM-5.3-Flash")
                 .unwrap();
@@ -777,7 +716,7 @@ mod tests {
         );
         // A reload re-attaches the comment, so a later rewrite (even of an
         // unrelated entry) keeps it.
-        let reloaded = EnvFileStore::new(path.clone(), None);
+        let reloaded = EnvFileStore::new(path.clone());
         reloaded.set("embedding::e1", "emb-key").unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("# GLM-5.3-Flash"), "comment lost: {text}");
@@ -786,7 +725,7 @@ mod tests {
     #[test]
     fn env_file_comment_updates_on_rename() {
         let path = temp_env_path("rename");
-        let store = EnvFileStore::new(path.clone(), None);
+        let store = EnvFileStore::new(path.clone());
         store.set_labeled("chat::p1", "sk-abc", "Old Name").unwrap();
         store.set_labeled("chat::p1", "sk-abc", "New Name").unwrap();
         let text = fs::read_to_string(&path).unwrap();
@@ -797,7 +736,7 @@ mod tests {
     #[test]
     fn env_file_comment_labels_flatten_to_one_line() {
         let path = temp_env_path("multiname");
-        let store = EnvFileStore::new(path.clone(), None);
+        let store = EnvFileStore::new(path.clone());
         store
             .set_labeled("chat::p1", "sk-abc", "Two\nLine\nName")
             .unwrap();
@@ -812,7 +751,7 @@ mod tests {
     fn scrub_writes_provider_name_comments() {
         let _g = install_memory_store();
         let path = temp_env_path("scrublabels");
-        set_store_for_tests(Some(Box::new(EnvFileStore::new(path.clone(), None))));
+        set_store_for_tests(Some(Box::new(EnvFileStore::new(path.clone()))));
         let mut settings = serde_json::json!({
             "providers": [
                 { "id": "p1", "name": "GLM-5.3-Flash", "apiKey": "sk-secret" },
