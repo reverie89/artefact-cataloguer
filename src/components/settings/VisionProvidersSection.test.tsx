@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { useState } from "react";
 import { cleanup, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 
 import { VisionProvidersSection } from "./VisionProvidersSection";
-import { initialState } from "../../app/state";
+import { initialState, providerDraftFromSettings } from "../../app/state";
 import type { AppState } from "../../app/state";
 import type { AppActions } from "../../app/actions";
 import type { Provider } from "../../app/types";
@@ -96,5 +98,71 @@ describe("VisionProvidersSection custom API format", () => {
     // The JSON template surfaces are hidden (their state is preserved, not shown).
     expect(screen.queryByText("Load template")).not.toBeInTheDocument();
     expect(screen.queryByPlaceholderText('{"input": "{{input}}"}')).not.toBeInTheDocument();
+  });
+});
+
+describe("VisionProvidersSection unsaved badge", () => {
+  const saved = provider({
+    bodyKind: "multipart",
+    formFields: [
+      { key: "image01", type: "file", value: "" },
+      { key: "query", type: "text", value: "{{input}}" },
+    ],
+  });
+
+  function renderDraftWith(entry?: Pick<Partial<Provider>, "formFields">) {
+    const state: AppState = {
+      ...initialState,
+      settings: { ...initialState.settings, providers: [saved] },
+      // Collapsed rows carry the badge; a live draft mirrors the post-Save state.
+      providerExpanded: {},
+      providerDraft: {
+        activeProvider: null,
+        providers: [{ ...providerDraftFromSettings({ ...initialState.settings, providers: [saved] }).providers[0], ...entry }],
+      },
+    };
+    return render(<VisionProvidersSection state={state} actions={makeActions()} />);
+  }
+
+  it("a saved multipart provider shows no unsaved badge (cloned form fields compare structurally)", () => {
+    renderDraftWith();
+    expect(screen.queryByText("Unsaved")).not.toBeInTheDocument();
+  });
+
+  it("a form-field edit shows the unsaved badge", () => {
+    renderDraftWith({ formFields: [{ key: "image01", type: "file", value: "" }, { key: "query", type: "text", value: "{{prompt}}" }] });
+    expect(screen.getByText("Unsaved")).toBeInTheDocument();
+  });
+});
+
+describe("VisionProvidersSection name field", () => {
+  // Mirrors useActions: a fresh actions object on every render, with a rename
+  // that writes back into the state the section renders from.
+  function Harness() {
+    const [name, setName] = useState("");
+    const state: AppState = {
+      ...initialState,
+      settings: { ...initialState.settings, providers: [provider({ name })] },
+      providerExpanded: { p1: true },
+    };
+    const actions = new Proxy<AppActions>({} as AppActions, {
+      get: (_t, key) =>
+        key === "setProvF"
+          ? (_id: string, _k: string, e: { target: { value: string } }) => setName(e.target.value)
+          : () => vi.fn(),
+    });
+    return <VisionProvidersSection state={state} actions={actions} />;
+  }
+
+  it("keeps focus on the provider name input while typing", async () => {
+    const user = userEvent.setup();
+    render(<Harness />);
+    const input = screen.getByLabelText("Provider name");
+    await user.click(input);
+    await user.keyboard("abc");
+
+    expect(screen.getByLabelText("Provider name")).toBe(input);
+    expect(input).toHaveFocus();
+    expect(input).toHaveValue("abc");
   });
 });
