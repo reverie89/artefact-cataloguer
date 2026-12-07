@@ -60,8 +60,9 @@ pub(crate) fn extract_tag_block<'a>(haystack: &'a str, tag: &str) -> Option<&'a 
 
 /// Read the value of an attribute on a tag's opening text. `tag_text` is the
 /// full opening tag slice (e.g. `<extraction field="Material">`). Case-
-/// insensitive attribute name match; returns the de-quoted value.
-fn tag_attr(tag_text: &str, attr: &str) -> Option<String> {
+/// insensitive attribute name match; returns the de-quoted value. Shared with
+/// the enrichment parser's `<fill column="…">` tags.
+pub(crate) fn tag_attr(tag_text: &str, attr: &str) -> Option<String> {
     let lower = tag_text.to_ascii_lowercase();
     let needle = format!("{attr}=");
     let idx = lower.find(&needle)?;
@@ -93,6 +94,35 @@ fn tag_attr(tag_text: &str, attr: &str) -> Option<String> {
 /// (a useful artefact-analysis health signal) but its text isn't carried —
 /// validation's context is built by `trim_for_validation` straight from the
 /// raw response.
+/// Ceiling for one `<open_field>` answer. Open text is free-form (the default
+/// prompts ask for structured markdown), so the bound is deliberately
+/// generous: it stops runaway or injected bulk text from reaching the export,
+/// not real catalogue answers. Vocab extractions are candidate-grounded
+/// upstream and the image description is never exported, so neither is
+/// bounded here.
+const MAX_OPEN_VALUE_CHARS: usize = 20_000;
+
+/// Normalize an LLM-returned open-field answer: strip control characters
+/// (newlines and tabs survive — the default prompts ask for multiline
+/// markdown) and cap the length, appending an ellipsis and a warning when the
+/// cap bites. The user's own edits in the review row are never bounded — this
+/// guards the model boundary only.
+fn bound_open_value(field: &str, raw: String, warnings: &mut Vec<String>) -> String {
+    let stripped: String = raw
+        .chars()
+        .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
+        .collect();
+    if stripped.chars().count() <= MAX_OPEN_VALUE_CHARS {
+        return stripped;
+    }
+    let mut cut: String = stripped.chars().take(MAX_OPEN_VALUE_CHARS).collect();
+    cut.push('…');
+    warnings.push(format!(
+        "{field}: answer exceeded {MAX_OPEN_VALUE_CHARS} characters — truncated"
+    ));
+    cut
+}
+
 pub(crate) fn parse_unified_response(content: &str, fields: &[FieldSpec]) -> UnifiedParse {
     let body = strip_code_fence(content);
     let mut extractions: HashMap<String, String> = HashMap::new();
@@ -128,8 +158,8 @@ pub(crate) fn parse_unified_response(content: &str, fields: &[FieldSpec]) -> Uni
             }
             extractions.insert(f.name.clone(), text);
         } else {
-            let text = open_map.get(&key).cloned().unwrap_or_default();
-            if text.is_empty() {
+            let raw = open_map.get(&key).cloned().unwrap_or_default();
+            if raw.is_empty() {
                 warnings.push(format!(
                     "{}: <open_field> {}",
                     f.name,
@@ -140,6 +170,7 @@ pub(crate) fn parse_unified_response(content: &str, fields: &[FieldSpec]) -> Uni
                     }
                 ));
             }
+            let text = bound_open_value(&f.name, raw, &mut warnings);
             open_values.insert(f.name.clone(), text);
         }
     }
@@ -203,32 +234,43 @@ pub(crate) fn parse_partition_response(
     (out, warnings)
 }
 
+/// Walk every `<tag …>…</tag>` block in `body` (case-insensitive, in order),
+/// calling `f` with the opening tag's full text (`<extraction field="M">`) and
+/// the block's trimmed inner text. An unclosed tag stops the walk (the
+/// remainder is treated as prose). The one tag-walk every XML-contract parser
+/// shares.
+pub(crate) fn for_each_tag_block(body: &str, tag: &str, mut f: impl FnMut(&str, &str)) {
+    let lower = body.to_ascii_lowercase();
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let mut search_from = 0;
+    while let Some(rel) = lower[search_from..].find(&open) {
+        let abs = search_from + rel;
+        let Some(open_end_rel) = lower[abs..].find('>') else {
+            break;
+        };
+        let open_end = abs + open_end_rel;
+        let open_text = &body[abs..=open_end];
+        let inner_start = open_end + 1;
+        let Some(close_rel) = lower[inner_start..].find(&close) else {
+            break;
+        };
+        let close_rel = inner_start + close_rel;
+        f(open_text, body[inner_start..close_rel].trim());
+        search_from = close_rel + close.len();
+    }
+}
+
 /// Read every `<component>…</component>` inner text from a `<components>`
 /// block, trimmed and in order. Case-insensitive tags; empty components are
 /// skipped; an unclosed tag stops the walk (the remainder is prose).
 fn collect_component_texts(block: &str) -> Vec<String> {
-    let lower = block.to_ascii_lowercase();
-    let open = "<component";
-    let close = "</component>";
     let mut out = Vec::new();
-    let mut search_from = 0;
-    while let Some(rel) = lower[search_from..].find(open) {
-        let abs = search_from + rel;
-        let open_end = match lower[abs..].find('>') {
-            Some(p) => abs + p,
-            None => break,
-        };
-        let inner_start = open_end + 1;
-        let close_rel = match lower[inner_start..].find(close) {
-            Some(p) => inner_start + p,
-            None => break,
-        };
-        let text = block[inner_start..close_rel].trim();
-        if !text.is_empty() {
-            out.push(text.to_string());
+    for_each_tag_block(block, "component", |_open, inner| {
+        if !inner.is_empty() {
+            out.push(inner.to_string());
         }
-        search_from = close_rel + close.len();
-    }
+    });
     out
 }
 
@@ -239,29 +281,12 @@ fn collect_component_texts(block: &str) -> Vec<String> {
 /// Callers distinguish the two via `contains_key` so "missing" (model broke
 /// format) and "empty" (model correctly had nothing to say) warn differently.
 fn collect_named_blocks(body: &str, tag: &str) -> HashMap<String, String> {
-    let lower = body.to_ascii_lowercase();
-    let open = format!("<{tag}");
-    let close = format!("</{tag}>");
     let mut out: HashMap<String, String> = HashMap::new();
-    let mut search_from = 0;
-    while let Some(rel) = lower[search_from..].find(&open) {
-        let abs = search_from + rel;
-        let open_end = match lower[abs..].find('>') {
-            Some(p) => abs + p,
-            None => break,
-        };
-        let open_text = &body[abs..=open_end];
-        let inner_start = open_end + 1;
-        let close_rel = match lower[inner_start..].find(&close) {
-            Some(p) => inner_start + p,
-            None => break,
-        };
-        let inner = body[inner_start..close_rel].trim().to_string();
+    for_each_tag_block(body, tag, |open_text, inner| {
         if let Some(name) = tag_attr(open_text, "field") {
-            out.insert(name.to_ascii_lowercase(), inner);
+            out.insert(name.to_ascii_lowercase(), inner.to_string());
         }
-        search_from = close_rel + close.len();
-    }
+    });
     out
 }
 
@@ -276,25 +301,9 @@ pub(crate) fn parse_validation_response(
     field_candidates: &HashMap<String, Vec<String>>,
 ) -> (HashMap<String, Vec<String>>, Vec<String>) {
     let body = strip_code_fence(content);
-    let lower = body.to_ascii_lowercase();
-    let open = "<validated";
-    let close = "</validated>";
     let mut out: HashMap<String, Vec<String>> = HashMap::new();
     let mut warnings = Vec::new();
-    let mut search_from = 0;
-    while let Some(rel) = lower[search_from..].find(open) {
-        let abs = search_from + rel;
-        let open_end = match lower[abs..].find('>') {
-            Some(p) => abs + p,
-            None => break,
-        };
-        let open_text = &body[abs..=open_end];
-        let inner_start = open_end + 1;
-        let close_rel = match lower[inner_start..].find(close) {
-            Some(p) => inner_start + p,
-            None => break,
-        };
-        let block = &body[inner_start..close_rel];
+    for_each_tag_block(body, "validated", |open_text, block| {
         let field_name = tag_attr(open_text, "field").unwrap_or_default();
         let picks = extract_picks(block);
         let allowed: Vec<String> = field_candidates
@@ -322,8 +331,7 @@ pub(crate) fn parse_validation_response(
             }
         }
         out.insert(field_name.to_ascii_lowercase(), kept);
-        search_from = close_rel + close.len();
-    }
+    });
     (out, warnings)
 }
 
@@ -615,6 +623,40 @@ Line two with "quotes" & ampersand</extraction>"#;
         assert!(warnings
             .iter()
             .any(|w| w.contains("Colour") && w.contains("missing")));
+    }
+
+    #[test]
+    fn open_value_strips_control_chars_keeps_newlines_and_tabs() {
+        // \r, NUL, DEL and a C1 control go; newline, tab and ordinary markup
+        // survive (the default open prompts ask for multiline markdown).
+        let raw = "line one\r\nline\u{0000}two\x7f\u{0085}end\there & \"quoted\" <ok>".to_string();
+        let mut warnings = Vec::new();
+        let out = bound_open_value("Description", raw, &mut warnings);
+        assert_eq!(out, "line one\nlinetwoend\there & \"quoted\" <ok>");
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn open_value_passes_multiline_markdown_verbatim_under_the_cap() {
+        let raw = "```\nRaw text:\nink inscription\n```\nNotes: bronze — patinated".to_string();
+        let mut warnings = Vec::new();
+        let out = bound_open_value("Physical Description", raw.clone(), &mut warnings);
+        assert_eq!(out, raw);
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn open_value_truncates_over_the_cap_with_a_warning() {
+        let raw = "a".repeat(MAX_OPEN_VALUE_CHARS + 1);
+        let mut warnings = Vec::new();
+        let out = bound_open_value("Description", raw, &mut warnings);
+        let mut expected = "a".repeat(MAX_OPEN_VALUE_CHARS);
+        expected.push('…');
+        assert_eq!(out, expected);
+        assert_eq!(
+            warnings,
+            vec!["Description: answer exceeded 20000 characters — truncated".to_string()]
+        );
     }
 
     #[test]

@@ -4,6 +4,7 @@ import { act, renderHook } from "@testing-library/react";
 import {
   buildLogSections,
   clearLogs,
+  MAX_EVENTS,
   pushLog,
   useLogErrorCount,
   useLogEvents,
@@ -51,13 +52,13 @@ describe("pushLog / clearLogs", () => {
   });
 
   it("caps the buffer at the configured maximum, keeping the newest", () => {
-    for (let i = 0; i < 510; i++) pushLog({ status: "ok", label: `row ${i}` });
+    for (let i = 0; i < MAX_EVENTS + 10; i++) pushLog({ status: "ok", label: `row ${i}` });
 
     const { result } = renderHook(() => useLogEvents());
-    expect(result.current).toHaveLength(500);
-    // The most recent 500 survive; the first 10 ("row 0".."row 9") are dropped.
+    expect(result.current).toHaveLength(MAX_EVENTS);
+    // The most recent MAX_EVENTS survive; the first 10 are dropped.
     expect(result.current[0].label).toBe("row 10");
-    expect(result.current[499].label).toBe("row 509");
+    expect(result.current[MAX_EVENTS - 1].label).toBe(`row ${MAX_EVENTS + 9}`);
   });
 
   it("clearLogs empties the stream", () => {

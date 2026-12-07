@@ -1,13 +1,18 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  applyEmbeddingConnectionTest,
+  baseUrlProblem,
   downgradeKeylessConnOk,
   embeddingModelOptions,
+  embeddingProviderEndpoints,
+  embeddingTemplateError,
   findUnsyncedVocabField,
   findVocabFieldWithoutEmbedding,
   providerEndpoints,
   recordForAI,
   selectedModelLacksImageInput,
+  toRustEmbeddingProvider,
 } from "./ai";
 import { _DEF } from "../app/defaults";
 import type { ArtefactField, CatalogueField, EmbeddingProvider, Provider, Settings, VocabEmbeddingStatus, VocabSource } from "../app/types";
@@ -21,7 +26,7 @@ function embedding(status: VocabEmbeddingStatus["status"], model: string | null 
 }
 
 function vocabField(id: string, name: string, vocabSources: string[]): CatalogueField {
-  return { id, name, type: "vocab", layout: "row", prompt: "", vocabSources, maxComponents: 1 };
+  return { id, name, type: "vocab", prompt: "", vocabSources, maxComponents: 1, netCount: null, shortlistCount: null };
 }
 
 function embeddingProvider(id: string, model: string): EmbeddingProvider {
@@ -31,16 +36,15 @@ function embeddingProvider(id: string, model: string): EmbeddingProvider {
 function source(id: string, name: string, opts: Partial<VocabSource>): VocabSource {
   return {
     id, name, files: [], fields: [],
-    ingestionField: null, labelField: null, badgeField: null,
     embedding: embedding("never"), ...opts,
   };
 }
 
 describe("recordForAI", () => {
   const fields: ArtefactField[] = [
-    { id: "a", name: "Material", description: "", prompt: "", includeForAI: true, includeInExport: true, useColumnLetter: false, column: "" },
-    { id: "b", name: "Internal Notes", description: "", prompt: "", includeForAI: false, includeInExport: true, useColumnLetter: false, column: "" },
-    { id: "c", name: "Curator's notes", description: "", prompt: "", includeForAI: true, includeInExport: false, useColumnLetter: false, column: "" },
+    { id: "a", name: "Material", role: "value", description: "", prompt: "", includeForAI: true, includeInExport: true, useColumnLetter: false, column: "" },
+    { id: "b", name: "Internal Notes", role: "value", description: "", prompt: "", includeForAI: false, includeInExport: true, useColumnLetter: false, column: "" },
+    { id: "c", name: "Curator's notes", role: "value", description: "", prompt: "", includeForAI: true, includeInExport: false, useColumnLetter: false, column: "" },
   ];
 
   it("keeps only configured columns with Include for AI on", () => {
@@ -122,7 +126,7 @@ describe("findUnsyncedVocabField", () => {
 
   it("ignores open-ended fields entirely", () => {
     const s = baseSettings(
-      [{ id: "f1", name: "Description", type: "open", layout: "row", prompt: "", vocabSources: ["v1"], maxComponents: 1 }],
+      [{ id: "f1", name: "Description", type: "open", prompt: "", vocabSources: ["v1"], maxComponents: 1, netCount: null, shortlistCount: null }],
       [source("v1", "Material Thesaurus", { embedding: embedding("never") })]
     );
     expect(findUnsyncedVocabField(s)).toBeNull();
@@ -209,9 +213,9 @@ describe("findVocabFieldWithoutEmbedding", () => {
 
 describe("downgradeKeylessConnOk", () => {
   // A settings.json moved from another install arrives with connStatus "ok"
-  // whose API key didn't come along (keys live in the OS keychain). The Test
-  // Connection button itself refuses a keyless provider, so those claims are
-  // dead on arrival — degrade to "err" at startup.
+  // whose API key didn't come along (keys live in the .env file beside the
+  // binary). The Test Connection button itself refuses a keyless provider, so
+  // those claims are dead on arrival — degrade to "err" at startup.
   function chatProvider(opts: Partial<Provider>): Provider {
     return { id: "p", name: "", baseUrl: "https://example.test/v1", apiKey: "k", model: "m", ...opts };
   }
@@ -256,5 +260,129 @@ describe("providerEndpoints", () => {
     expect(
       providerEndpoints({ baseUrl: "https://vision.example.com/platform/gpt-6-luna/", apiFormat: "custom" }).completions,
     ).toBe("https://vision.example.com/platform/gpt-6-luna");
+  });
+});
+
+describe("applyEmbeddingConnectionTest", () => {
+  const tested = { id: "e1", name: "e1", baseUrl: "https://example.test/v1/embeddings", apiKey: "k", model: "old", modelOptions: ["old"], imageInputModels: null };
+
+  it("applies a fresh list and keeps a model it still advertises", () => {
+    expect(applyEmbeddingConnectionTest(tested, { ok: "", models: ["old", "new"], image_input: ["new"] })).toEqual({
+      model: "old", modelOptions: ["old", "new"], imageInputModels: ["new"], connStatus: "ok",
+    });
+  });
+
+  it("refreshes the list on a failed model check and reports err", () => {
+    // The provider was reached, so its list must still reach the picker.
+    expect(applyEmbeddingConnectionTest(tested, { ok: "", models: ["old", "new"], image_input: null, error: "HTTP 404: no endpoints" })).toEqual({
+      model: "old", modelOptions: ["old", "new"], imageInputModels: null, connStatus: "err",
+    });
+  });
+
+  it("clears a model a fresh list no longer advertises", () => {
+    expect(applyEmbeddingConnectionTest(tested, { ok: "", models: ["new"], image_input: null, error: "stale pick" })).toEqual({
+      model: "", modelOptions: ["new"], imageInputModels: null, connStatus: "err",
+    });
+  });
+
+  it("keeps the list and model when no listing was available", () => {
+    // An empty list means nothing was listed — it must not wipe the card.
+    expect(applyEmbeddingConnectionTest(tested, { ok: "", models: [], image_input: null })).toEqual({
+      model: "old", modelOptions: ["old"], imageInputModels: null, connStatus: "ok",
+    });
+  });
+});
+
+describe("toRustEmbeddingProvider", () => {
+  it("defaults the format and sends empty custom fields for a native provider", () => {
+    expect(toRustEmbeddingProvider(embeddingProvider("e1", "m"))).toEqual({
+      name: "e1", baseUrl: "https://example.test/v1/embeddings", apiKey: "k", model: "m",
+      apiFormat: "openai", authHeader: "", requestsPerMinute: 0, textTemplate: "", imageTemplate: "",
+    });
+  });
+
+  it("carries a custom provider's typed fields", () => {
+    const custom: EmbeddingProvider = {
+      ...embeddingProvider("e1", "m"), apiFormat: "custom", authHeader: "x-api-key", textTemplate: '{"input":"{{input}}"}', imageTemplate: '{"image":"{{image}}"}',
+    };
+    expect(toRustEmbeddingProvider(custom)).toMatchObject({
+      apiFormat: "custom", authHeader: "x-api-key", textTemplate: '{"input":"{{input}}"}', imageTemplate: '{"image":"{{image}}"}',
+    });
+  });
+});
+
+describe("embeddingProviderEndpoints", () => {
+  it("posts a custom provider's base URL as-is and has no model listing", () => {
+    expect(embeddingProviderEndpoints({ baseUrl: "https://gw.example/embed/", apiFormat: "custom" })).toEqual({
+      embeddings: "https://gw.example/embed", models: "",
+    });
+  });
+});
+
+describe("embeddingTemplateError", () => {
+  // Mirrors Rust's embeddings/custom.rs, which raises the same rules at sync
+  // time; these cases track its unit tests.
+  const validText = '{\n  "model": "{{model}}",\n  "input": "{{input}}"\n}';
+  const validImage = '{\n  "model": "{{model}}",\n  "image": "data:{{mime}};base64,{{image}}"\n}';
+
+  it("accepts a text request whose whole value is the input token, at any depth", () => {
+    expect(embeddingTemplateError("text", validText)).toBeNull();
+    expect(embeddingTemplateError("text", '{"body":{"texts":["{{input}}"]}}')).toBeNull();
+  });
+
+  it("names each text-request defect", () => {
+    expect(embeddingTemplateError("text", "  ")).toBe("Needs a text request");
+    expect(embeddingTemplateError("text", "{ not json")).toBe("Text request must be valid JSON");
+    expect(embeddingTemplateError("text", '{"model":"{{model}}"}')).toBe('Text request must include "{{input}}"');
+    expect(embeddingTemplateError("text", '{"input":"prefix {{input}}"}')).toBe(
+      "Text request must use {{input}} as a whole value — it becomes the batch as a JSON array",
+    );
+    expect(embeddingTemplateError("text", '{"input":"{{input}}","type":"{{mime}}"}')).toBe(
+      "Text request carries texts only — remove {{image}} and {{mime}}",
+    );
+  });
+
+  it("accepts an image request carrying the image token inside a longer string", () => {
+    expect(embeddingTemplateError("image", validImage)).toBeNull();
+  });
+
+  it("names each image-request defect", () => {
+    expect(embeddingTemplateError("image", "")).toBe("Needs an image request");
+    expect(embeddingTemplateError("image", "[")).toBe("Image request must be valid JSON");
+    expect(embeddingTemplateError("image", '{"model":"{{model}}"}')).toBe('Image request must include "{{image}}"');
+    expect(embeddingTemplateError("image", '{"image":"{{image}}","text":"{{input}}"}')).toBe(
+      "Image request can't use {{input}} — it carries an image",
+    );
+  });
+});
+
+describe("baseUrlProblem", () => {
+  it("accepts https anywhere and loopback/LAN plain http", () => {
+    expect(baseUrlProblem("https://api.openai.com/v1")).toBeNull();
+    expect(baseUrlProblem("https://gateway.example")).toBeNull();
+    expect(baseUrlProblem("http://localhost:11434")).toBeNull();
+    expect(baseUrlProblem("http://127.0.0.1:8080")).toBeNull();
+    expect(baseUrlProblem("http://[::1]:11434")).toBeNull();
+    expect(baseUrlProblem("http://192.168.1.50:8000")).toBeNull();
+    expect(baseUrlProblem("http://10.0.0.5")).toBeNull();
+    expect(baseUrlProblem("http://[fd00::5]:8000")).toBeNull();
+  });
+
+  it("rejects public plain http with the rule", () => {
+    expect(baseUrlProblem("http://example.com")).toBe(
+      "Base URL must be https:// — plain http is allowed only for localhost and LAN addresses",
+    );
+    expect(baseUrlProblem("http://8.8.8.8")).toContain("https://");
+    expect(baseUrlProblem("http://sub.attacker.example")).toContain("https://");
+  });
+
+  it("rejects other schemes, embedded credentials and garbage", () => {
+    expect(baseUrlProblem("ftp://example.com")).toBe("Only http:// and https:// addresses are allowed");
+    expect(baseUrlProblem("localhost:11434")).toBe("Only http:// and https:// addresses are allowed");
+    expect(baseUrlProblem("https://user:pass@api.example.com")).toBe(
+      "Remove the user:password part from the address",
+    );
+    expect(baseUrlProblem("not a url")).toBe("Needs a valid URL starting with http:// or https://");
+    expect(baseUrlProblem("   ")).toBe("Needs a valid URL starting with http:// or https://");
   });
 });

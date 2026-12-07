@@ -1,24 +1,20 @@
-//! The chat-completions round trip: the multi-turn conversation model
-//! (`Turn`/`ImageData`), per-provider request-body serialization
-//! (`build_completion_body`), per-provider answer extraction
-//! (`parse_completion_content`), and `do_completion`, the HTTP call itself.
-//!
-//! Serialization and transport deliberately live together in this one module:
-//! `do_completion` interleaves its boundary logging with the request/response
-//! flow, so a clean split would need an emitter/callback abstraction first.
-//! The pure serialization/extraction halves are kept free of transport and
-//! logging concerns (they take JSON in / return values out).
+//! The pure halves of the chat-completions round trip: the multi-turn
+//! conversation model (`Turn`/`ImageData`), per-provider request-body
+//! serialization (`build_completion_body`), and per-provider answer
+//! extraction (`parse_completion_content`). No transport, no logging — JSON
+//! in, values out. The HTTP round trip itself (`do_completion`) lives in
+//! [`super::transport`].
 
 // `Engine` must be in scope to call `base64::engine::general_purpose::STANDARD.encode`.
 use base64::Engine;
-use serde_json::{json, Value};
-use std::time::{Duration, Instant};
-use tauri::{AppHandle, Runtime};
 
-use super::logging::{
-    log_headers, log_stage, next_call_group, redact_body, PipelineStageEvent, VerbosePayload,
-};
-use super::transport::{http_client, trim_trailing_slash, TIMEOUT_SECS};
+/// An image turn's bytes as standard base64 — the one encoding every API
+/// family's body builder shares.
+fn encode_image(img: &ImageData) -> String {
+    base64::engine::general_purpose::STANDARD.encode(&img.bytes)
+}
+use serde_json::{json, Value};
+
 use super::types::{ApiFormat, CustomBodyKind, FormField, FormFieldType, Provider, ThinkingEffort};
 
 /// Inlined image attached to a single multimodal prompt: raw bytes + mime type.
@@ -93,14 +89,17 @@ pub(crate) enum MultipartPart {
 /// custom family flattens the conversation into its single `input` string and
 /// shapes the body from the user-authored template/form (see the variant doc
 /// in `types.rs`).
-fn build_completion_body(provider: &Provider, turns: &[Turn]) -> Result<CompletionBody, String> {
+pub(crate) fn build_completion_body(
+    provider: &Provider,
+    turns: &[Turn],
+) -> Result<CompletionBody, String> {
     match provider.api_format {
         ApiFormat::OpenAi => {
             let messages: Vec<Value> = turns
                 .iter()
                 .map(|t| match (&t.image, t.role) {
                     (Some(img), TurnRole::User) => {
-                        let b64 = base64::engine::general_purpose::STANDARD.encode(&img.bytes);
+                        let b64 = encode_image(img);
                         let data_url = format!("data:{};base64,{}", img.mime, b64);
                         json!({
                             "role": t.role.as_str(),
@@ -129,7 +128,7 @@ fn build_completion_body(provider: &Provider, turns: &[Turn]) -> Result<Completi
                 .iter()
                 .map(|t| match (&t.image, t.role) {
                     (Some(img), TurnRole::User) => {
-                        let b64 = base64::engine::general_purpose::STANDARD.encode(&img.bytes);
+                        let b64 = encode_image(img);
                         json!({
                             "role": t.role.as_str(),
                             "content": [
@@ -170,7 +169,7 @@ fn build_completion_body(provider: &Provider, turns: &[Turn]) -> Result<Completi
             let mut input: Vec<Value> = Vec::new();
             for t in turns {
                 if let Some(img) = &t.image {
-                    let b64 = base64::engine::general_purpose::STANDARD.encode(&img.bytes);
+                    let b64 = encode_image(img);
                     input.push(json!({ "type": "text", "text": t.text }));
                     input.push(json!({ "type": "image", "data": b64, "mime_type": img.mime }));
                 } else {
@@ -213,12 +212,12 @@ fn build_completion_body(provider: &Provider, turns: &[Turn]) -> Result<Completi
 
 /// The token a custom body's template or text form rows must carry —
 /// replaced with the flattened prompt text.
-const CUSTOM_INPUT_TOKEN: &str = "{{input}}";
+pub(crate) const CUSTOM_INPUT_TOKEN: &str = "{{input}}";
 /// Replaced with the artefact image's raw base64. Empty when the call carries
 /// no image — but a body referencing the token then fails the build instead.
-const CUSTOM_IMAGE_TOKEN: &str = "{{image}}";
+pub(crate) const CUSTOM_IMAGE_TOKEN: &str = "{{image}}";
 /// Replaced with the artefact image's mime type (empty when there is none).
-const CUSTOM_MIME_TOKEN: &str = "{{mime}}";
+pub(crate) const CUSTOM_MIME_TOKEN: &str = "{{mime}}";
 
 /// Which custom tokens a substitution pass saw. `{{input}}` and `{{image}}`
 /// drive the build-time validation; `{{mime}}` is free to come and go.
@@ -228,35 +227,72 @@ struct TokenHits {
     image: bool,
 }
 
-/// Replace every token occurrence in one string value, recording what was
-/// seen. Shared by the JSON template walker and the multipart text rows so
-/// both body modes accept exactly the same token set.
-fn replace_tokens(
+impl TokenHits {
+    /// Read the hits off the token list a substitution pass returned.
+    fn from_seen(seen: &[&'static str]) -> Self {
+        Self {
+            input: seen.contains(&CUSTOM_INPUT_TOKEN),
+            image: seen.contains(&CUSTOM_IMAGE_TOKEN),
+        }
+    }
+}
+
+/// Replace every token occurrence in one string value, recording which tokens
+/// the original contained. One implementation for every custom provider: the
+/// JSON template walker and the multipart text rows of this module, and the
+/// embedding templates in `embeddings::custom`.
+pub(crate) fn replace_string_tokens(
     s: &str,
-    input: &str,
-    image_b64: Option<&str>,
-    mime: &str,
-    hits: &mut TokenHits,
+    tokens: &[(&'static str, &str)],
+    seen: &mut Vec<&'static str>,
 ) -> String {
-    if s.contains(CUSTOM_INPUT_TOKEN) {
-        hits.input = true;
+    for (token, _) in tokens {
+        if s.contains(token) && !seen.contains(token) {
+            seen.push(token);
+        }
     }
-    if s.contains(CUSTOM_IMAGE_TOKEN) {
-        hits.image = true;
+    let mut out = s.to_string();
+    for (token, replacement) in tokens {
+        out = out.replace(token, replacement);
     }
-    s.replace(CUSTOM_INPUT_TOKEN, input)
-        .replace(CUSTOM_IMAGE_TOKEN, image_b64.unwrap_or(""))
-        .replace(CUSTOM_MIME_TOKEN, mime)
+    out
+}
+
+/// Walk `v`, replacing every token occurrence inside string values, and
+/// return the tokens the original carried. Substituting on the parsed
+/// `Value` lets serde re-escape arbitrary text (quotes, newlines) on the way
+/// out. Object keys are left alone: only values carry tokens.
+pub(crate) fn substitute_tokens(
+    v: &mut Value,
+    tokens: &[(&'static str, &str)],
+) -> Vec<&'static str> {
+    let mut seen = Vec::new();
+    substitute_into(v, tokens, &mut seen);
+    seen
+}
+
+fn substitute_into(v: &mut Value, tokens: &[(&'static str, &str)], seen: &mut Vec<&'static str>) {
+    match v {
+        Value::String(s) => *s = replace_string_tokens(s, tokens, seen),
+        Value::Array(items) => {
+            for item in items {
+                substitute_into(item, tokens, seen);
+            }
+        }
+        Value::Object(map) => {
+            for value in map.values_mut() {
+                substitute_into(value, tokens, seen);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Base64 + mime pair for token substitution; `None`/empty when the call
 /// carries no image.
 fn image_tokens(image: Option<&ImageData>) -> (Option<String>, String) {
     match image {
-        Some(img) => (
-            Some(base64::engine::general_purpose::STANDARD.encode(&img.bytes)),
-            img.mime.clone(),
-        ),
+        Some(img) => (Some(encode_image(img)), img.mime.clone()),
         None => (None, String::new()),
     }
 }
@@ -264,9 +300,7 @@ fn image_tokens(image: Option<&ImageData>) -> (Option<String>, String) {
 /// Materialize a custom provider's user-typed JSON message template into the
 /// request body. The template must parse as JSON and carry `{{input}}`; when
 /// the call carries the artefact image it must also carry `{{image}}` — the
-/// image never silently drops. The substitution happens on the parsed
-/// `Value`, so arbitrary prompt text (quotes, newlines) is re-escaped safely
-/// by serde on the way out. Errors name the exact defect: empty template,
+/// image never silently drops. Errors name the exact defect: empty template,
 /// invalid JSON, a missing token, or an image mismatch.
 fn build_custom_body(
     template: &str,
@@ -281,8 +315,11 @@ fn build_custom_body(
     let mut body: Value = serde_json::from_str(template)
         .map_err(|e| format!("message format is not valid JSON: {e}"))?;
     let (image_b64, mime) = image_tokens(image);
-    let mut hits = TokenHits::default();
-    substitute_custom_tokens(&mut body, input, image_b64.as_deref(), &mime, &mut hits);
+    let seen = substitute_tokens(
+        &mut body,
+        &custom_tokens(input, image_b64.as_deref(), &mime),
+    );
+    let hits = TokenHits::from_seen(&seen);
     if !hits.input {
         return Err(format!(
             "message format must include {CUSTOM_INPUT_TOKEN} — the prompt text has nowhere to go"
@@ -302,30 +339,18 @@ fn build_custom_body(
     Ok(body)
 }
 
-/// Walk `v`, replacing every token occurrence inside string values.
-fn substitute_custom_tokens(
-    v: &mut Value,
-    input: &str,
-    image_b64: Option<&str>,
-    mime: &str,
-    hits: &mut TokenHits,
-) {
-    match v {
-        Value::String(s) => {
-            *s = replace_tokens(s, input, image_b64, mime, hits);
-        }
-        Value::Array(items) => {
-            for item in items {
-                substitute_custom_tokens(item, input, image_b64, mime, hits);
-            }
-        }
-        Value::Object(map) => {
-            for value in map.values_mut() {
-                substitute_custom_tokens(value, input, image_b64, mime, hits);
-            }
-        }
-        _ => {}
-    }
+/// The chat family's token set for one call: the flattened prompt, the image
+/// base64 (empty when the call carries none) and its mime.
+fn custom_tokens<'a>(
+    input: &'a str,
+    image_b64: Option<&'a str>,
+    mime: &'a str,
+) -> [(&'static str, &'a str); 3] {
+    [
+        (CUSTOM_INPUT_TOKEN, input),
+        (CUSTOM_IMAGE_TOKEN, image_b64.unwrap_or("")),
+        (CUSTOM_MIME_TOKEN, mime),
+    ]
 }
 
 /// Materialize a custom provider's multipart form: text rows carry the
@@ -344,7 +369,7 @@ fn build_custom_multipart(
     }
     let (image_b64, mime) = image_tokens(image);
     let mut parts: Vec<MultipartPart> = Vec::new();
-    let mut hits = TokenHits::default();
+    let mut seen = Vec::new();
     let mut file_rows = 0usize;
     for field in fields {
         let key = field.key.trim();
@@ -359,8 +384,11 @@ fn build_custom_multipart(
                 });
             }
             FormFieldType::Text => {
-                let value =
-                    replace_tokens(&field.value, input, image_b64.as_deref(), &mime, &mut hits);
+                let value = replace_string_tokens(
+                    &field.value,
+                    &custom_tokens(input, image_b64.as_deref(), &mime),
+                    &mut seen,
+                );
                 parts.push(MultipartPart::Text {
                     key: key.to_string(),
                     value,
@@ -368,6 +396,7 @@ fn build_custom_multipart(
             }
         }
     }
+    let hits = TokenHits::from_seen(&seen);
     if !hits.input {
         return Err(format!(
             "the form needs {CUSTOM_INPUT_TOKEN} in a text field — the prompt text has nowhere to go"
@@ -388,33 +417,6 @@ fn build_custom_multipart(
     })
 }
 
-/// One-line description of a multipart form for the boundary log: field
-/// names and sizes only — the image bytes never reach the log.
-fn multipart_log_body(image: &ImageData, parts: &[MultipartPart]) -> String {
-    let fields = parts
-        .iter()
-        .map(|p| match p {
-            MultipartPart::Text { key, value } => format!("{key}=<text {} chars>", value.len()),
-            MultipartPart::File { key } => {
-                format!("{key}=<file {} {}B>", image.mime, image.bytes.len())
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("<multipart: {fields}>")
-}
-
-/// File-name extension for the multipart file part, from the image mime.
-fn mime_ext(mime: &str) -> &'static str {
-    match mime {
-        "image/jpeg" | "image/jpg" => "jpg",
-        "image/png" => "png",
-        "image/webp" => "webp",
-        "image/gif" => "gif",
-        _ => "bin",
-    }
-}
-
 /// Error returned when the model stopped because it exhausted its output
 /// budget. Surfed explicitly (instead of parsing the partial text and letting
 /// the XML contract complain about "missing" blocks) because the real cause —
@@ -425,7 +427,7 @@ const TRUNCATED_ERR: &str = "response hit max_tokens before finishing — if thi
 /// family. Pure: takes the parsed JSON, returns the content string or an
 /// error, delegating to the per-dialect helpers (which the custom family
 /// chains across — see `parse_custom_answer`).
-fn parse_completion_content(fmt: ApiFormat, v: &Value) -> Result<String, String> {
+pub(crate) fn parse_completion_content(fmt: ApiFormat, v: &Value) -> Result<String, String> {
     match fmt {
         ApiFormat::OpenAi => parse_openai_answer(v),
         ApiFormat::Anthropic => parse_anthropic_answer(v),
@@ -563,242 +565,9 @@ fn gemini_entries_text(arr: Option<&Value>) -> Option<&str> {
         })
 }
 
-/// Generic over the runtime so the live-pipeline probe can run the real
-/// command against a mock app (production infers `R = Wry`).
-pub(crate) async fn do_completion<R: Runtime>(
-    app: &AppHandle<R>,
-    provider: &Provider,
-    label: &str,
-    row_id: &str,
-    turns: &[Turn],
-) -> Result<(String, String), String> {
-    let base = trim_trailing_slash(&provider.base_url);
-    let (url, _models_url) = provider.api_format.endpoints(&base);
-
-    // Body construction is isolated in `build_completion_body`; this function
-    // owns only transport + boundary logging.
-    let body: CompletionBody = build_completion_body(provider, turns)?;
-    let auth = provider
-        .api_format
-        .auth(&provider.api_key, &provider.auth_header);
-
-    // One group id per call so the renderer resolves the in-flight "busy" dot
-    // (request sent) when the terminal stage lands. The label identifies which
-    // pipeline step this call belongs to ("Artefact Analysis" / "Cataloguing").
-    let job_group = next_call_group();
-    log_stage(
-        app,
-        PipelineStageEvent {
-            stage: "postSent",
-            job_group: job_group.clone(),
-            row_id: Some(row_id.to_string()),
-            status: "busy",
-            label: if label.is_empty() {
-                None
-            } else {
-                Some(label.to_string())
-            },
-            detail: Some(url.clone()),
-            elapsed_ms: None,
-            verbose: Some(VerbosePayload {
-                method: Some("POST".to_string()),
-                url: Some(url.clone()),
-                headers: Some(log_headers(&auth, &provider.api_key)),
-                body: Some(match &body {
-                    CompletionBody::Json(v) => redact_body(v),
-                    CompletionBody::Multipart { image, parts } => {
-                        Value::String(multipart_log_body(image, parts))
-                    }
-                }),
-                status: None,
-                job_id: None,
-                description: None,
-                error: None,
-            }),
-        },
-    );
-
-    let client = http_client(Duration::from_secs(TIMEOUT_SECS))?;
-
-    let mut req = client.post(&url);
-    match &body {
-        CompletionBody::Json(v) => req = req.json(v),
-        CompletionBody::Multipart { image, parts } => {
-            let mut form = reqwest::multipart::Form::new();
-            for part in parts {
-                form = match part {
-                    MultipartPart::Text { key, value } => form.text(key.clone(), value.clone()),
-                    MultipartPart::File { key } => form.part(
-                        key.clone(),
-                        reqwest::multipart::Part::bytes(image.bytes.clone())
-                            .file_name(format!("image.{}", mime_ext(&image.mime)))
-                            .mime_str(&image.mime)
-                            .map_err(|e| format!("invalid image mime type {}: {e}", image.mime))?,
-                    ),
-                };
-            }
-            req = req.multipart(form);
-        }
-    }
-    for (name, value) in auth {
-        req = req.header(name, value);
-    }
-
-    let started = Instant::now();
-    let resp = match req.send().await {
-        Ok(r) => r,
-        Err(e) => {
-            let message = format!("request failed: {e}");
-            log_stage(
-                app,
-                PipelineStageEvent {
-                    stage: "failed",
-                    job_group: job_group.clone(),
-                    row_id: Some(row_id.to_string()),
-                    status: "fail",
-                    label: None,
-                    detail: Some("transport error".to_string()),
-                    elapsed_ms: Some(started.elapsed().as_millis() as u64),
-                    verbose: Some(VerbosePayload {
-                        method: Some("POST".to_string()),
-                        url: Some(url.clone()),
-                        error: Some(message.clone()),
-                        body: None,
-                        headers: None,
-                        status: None,
-                        job_id: None,
-                        description: None,
-                    }),
-                },
-            );
-            return Err(message);
-        }
-    };
-
-    let status = resp.status();
-    let text = resp.text().await.map_err(|e| e.to_string())?;
-    let elapsed = started.elapsed().as_millis() as u64;
-    if !status.is_success() {
-        log_stage(
-            app,
-            PipelineStageEvent {
-                stage: "failed",
-                job_group: job_group.clone(),
-                row_id: Some(row_id.to_string()),
-                status: "fail",
-                label: None,
-                detail: Some(format!("HTTP {}", status.as_u16())),
-                elapsed_ms: Some(elapsed),
-                verbose: Some(VerbosePayload {
-                    method: Some("POST".to_string()),
-                    url: Some(url.clone()),
-                    status: Some(status.as_u16()),
-                    error: Some(text.clone()),
-                    body: None,
-                    headers: None,
-                    job_id: None,
-                    description: None,
-                }),
-            },
-        );
-        return Err(format!("HTTP {}: {}", status.as_u16(), text));
-    }
-
-    // Parse JSON first so the log description can show the extracted model text
-    // rather than a raw 500-char JSON blob.
-    let v: Value = serde_json::from_str(&text).map_err(|e| {
-        let msg = format!("bad JSON response: {e}");
-        log_stage(
-            app,
-            PipelineStageEvent {
-                stage: "done",
-                job_group: job_group.clone(),
-                row_id: Some(row_id.to_string()),
-                status: "ok",
-                label: None,
-                detail: Some(format!("HTTP {} ({}ms)", status.as_u16(), elapsed)),
-                elapsed_ms: Some(elapsed),
-                verbose: Some(VerbosePayload {
-                    method: Some("POST".to_string()),
-                    url: Some(url.clone()),
-                    status: Some(status.as_u16()),
-                    description: Some(text.clone()),
-                    error: Some(msg.clone()),
-                    body: None,
-                    headers: None,
-                    job_id: None,
-                }),
-            },
-        );
-        msg
-    })?;
-
-    let content = match parse_completion_content(provider.api_format, &v) {
-        Ok(c) => c,
-        Err(e) => {
-            log_stage(
-                app,
-                PipelineStageEvent {
-                    stage: "done",
-                    job_group: job_group.clone(),
-                    row_id: Some(row_id.to_string()),
-                    status: "ok",
-                    label: None,
-                    detail: Some(format!("HTTP {} ({}ms)", status.as_u16(), elapsed)),
-                    elapsed_ms: Some(elapsed),
-                    verbose: Some(VerbosePayload {
-                        method: Some("POST".to_string()),
-                        url: Some(url.clone()),
-                        status: Some(status.as_u16()),
-                        description: Some(text.clone()),
-                        error: Some(e.clone()),
-                        body: None,
-                        headers: None,
-                        job_id: None,
-                    }),
-                },
-            );
-            return Err(e);
-        }
-    };
-
-    // Surface which model actually answered — routed endpoints may resolve
-    // the requested model to something else, and the response `model` field
-    // reveals it.
-    let selected_model = v["model"].as_str().map(str::to_string);
-    let detail = match &selected_model {
-        Some(m) => format!("HTTP {} ({}ms) via {}", status.as_u16(), elapsed, m),
-        None => format!("HTTP {} ({}ms)", status.as_u16(), elapsed),
-    };
-
-    log_stage(
-        app,
-        PipelineStageEvent {
-            stage: "done",
-            job_group: job_group.clone(),
-            row_id: Some(row_id.to_string()),
-            status: "ok",
-            label: None,
-            detail: Some(detail),
-            elapsed_ms: Some(elapsed),
-            verbose: Some(VerbosePayload {
-                method: Some("POST".to_string()),
-                url: Some(url.clone()),
-                status: Some(status.as_u16()),
-                description: Some(content.trim().to_string()),
-                body: None,
-                headers: None,
-                job_id: None,
-                error: None,
-            }),
-        },
-    );
-
-    Ok((content, job_group))
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::transport::multipart_log_body;
     use super::*;
     use crate::ai::types::{ApiFormat, Provider};
     use serde_json::{json, Value};
@@ -912,6 +681,7 @@ mod tests {
             api_format: format,
             thinking: None,
             auth_header: String::new(),
+            requests_per_minute: 0,
             body_template: String::new(),
             body_kind: CustomBodyKind::default(),
             form_fields: Vec::new(),
@@ -1412,13 +1182,6 @@ mod tests {
         assert_eq!(p.form_fields.len(), 2);
         // An omitted "type" defaults to text.
         assert_eq!(p.form_fields[1].field_type, FormFieldType::Text);
-    }
-
-    #[test]
-    fn mime_ext_maps_the_image_mimes() {
-        assert_eq!(mime_ext("image/jpeg"), "jpg");
-        assert_eq!(mime_ext("image/png"), "png");
-        assert_eq!(mime_ext("image/tiff"), "bin");
     }
 
     #[test]

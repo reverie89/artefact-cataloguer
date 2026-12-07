@@ -6,9 +6,9 @@
 //! redaction, raw model responses), then a digest — the judge's parsed
 //! components, the scored per-component candidate nets, and the final result.
 //!
-//! The on-disk settings are never written: the partition judge's preconditions
-//! (`validationEnabled`, the Colour field's `maxComponents`) are flipped in the
-//! in-memory copy only. API keys are rehydrated through the app's own
+//! The on-disk settings are never written: the partition judge's multi-
+//! component precondition (the Colour field's `maxComponents`) is flipped in
+//! the in-memory copy only. API keys are rehydrated through the app's own
 //! `secrets` path and are never printed.
 //!
 //! Usage (the settings live beside the debug binary; the image path is yours):
@@ -46,9 +46,7 @@ const PROBE_MULTI_FIELD: &str = "Colour";
 const PROBE_MULTI_FIELD_CAP: u32 = 5;
 
 /// Load the debug settings read-only and rehydrate keys from the debug
-/// build's `.env` (OS keychain as migration fallback). Prompt normalization
-/// is skipped: the live file carries no double-escaped prompt strings, so it
-/// would be a no-op.
+/// build's `.env` (OS keychain as migration fallback).
 fn load_debug_settings() -> StateBundle {
     install_debug_secret_store();
     let raw = std::fs::read_to_string(DEBUG_SETTINGS)
@@ -174,88 +172,6 @@ fn drain(rx: &Receiver<serde_json::Value>) -> Vec<serde_json::Value> {
         out.push(v);
     }
     out
-}
-
-/// Kernel-keyutils visibility report: walks every keyring this process can
-/// reach (session / user-session / user / persistent) and prints only the
-/// descriptions of `artefact-cataloguer` keys (never values), plus how many
-/// unrelated keys each ring holds. Diagnoses the legacy migration fallback:
-/// the app stores keys in the `.env` file now, so ring entries are pre-`.env`
-/// leftovers the fallback may still consult — a key entered in another login
-/// session (or on another machine) is invisible here.
-#[test]
-#[ignore = "diagnostic: reports visible keyutils leftovers; run with --ignored --nocapture"]
-fn probe_keychain_visibility() {
-    use linux_keyutils::{KeyRing, KeyRingIdentifier, LinkNode};
-
-    fn walk(kr: KeyRing, path: String, depth: usize) {
-        match kr.get_links(64) {
-            Ok(links) => {
-                let (mut ours, mut other) = (0usize, 0usize);
-                for (i, node) in links.iter().enumerate() {
-                    match node {
-                        LinkNode::KeyRing(inner) if depth < 3 => {
-                            walk(*inner, format!("{path}[{i}]"), depth + 1);
-                        }
-                        LinkNode::KeyRing(_) => {}
-                        LinkNode::Key(key) => match key.metadata() {
-                            Ok(meta) => {
-                                // Metadata fields are private; Debug carries
-                                // the description.
-                                let text = format!("{meta:?}");
-                                if text.contains("artefact-cataloguer") {
-                                    ours += 1;
-                                    println!("[keydiag]   {path} :: {text}");
-                                } else {
-                                    other += 1;
-                                }
-                            }
-                            Err(_) => other += 1,
-                        },
-                    }
-                }
-                println!("[keydiag] {path}: {ours} app key(s), {other} unrelated");
-            }
-            Err(e) => println!("[keydiag] {path}: unreadable ({e})"),
-        }
-    }
-
-    // The app's own lookup for every configured provider (presence only).
-    let bundle = load_debug_settings();
-    for arr in ["providers", "embeddingProviders"] {
-        if let Some(list) = bundle.settings[arr].as_array() {
-            for p in list {
-                let id = p["id"].as_str().unwrap_or_default();
-                let entry = if arr == "providers" {
-                    crate::secrets::chat_entry_id(id)
-                } else {
-                    crate::secrets::embedding_entry_id(id)
-                };
-                println!(
-                    "[keydiag] app lookup {entry}: {}",
-                    if crate::secrets::get_key(&entry).is_some() {
-                        "present"
-                    } else {
-                        "absent"
-                    }
-                );
-            }
-        }
-    }
-
-    for (name, id) in [
-        ("session", KeyRingIdentifier::Session),
-        ("user-session", KeyRingIdentifier::UserSession),
-        ("user", KeyRingIdentifier::User),
-    ] {
-        if let Ok(kr) = KeyRing::from_special_id(id, false) {
-            walk(kr, name.to_string(), 0);
-        }
-    }
-    match KeyRing::get_persistent(KeyRingIdentifier::Session) {
-        Ok(kr) => walk(kr, "persistent".to_string(), 0),
-        Err(e) => println!("[keydiag] persistent: unreachable ({e})"),
-    }
 }
 
 /// Resolve the chat provider the probe runs with: `AC_PROBE_PROVIDER` (id or
@@ -388,7 +304,7 @@ async fn live_pipeline_probe() {
         "{PROBE_MULTI_FIELD} field missing from settings or not flipped"
     );
     println!(
-        "[probe] fields: {} — validation ON, {} maxComponents \
+        "[probe] fields: {} — {} maxComponents \
          {PROBE_MULTI_FIELD_CAP}, net {net_count}, shortlist {shortlist_count}",
         fields
             .iter()
@@ -437,6 +353,8 @@ async fn live_pipeline_probe() {
         "imagePath": dest.to_string_lossy(),
         "artefactAnalysisSystemPrompt":
             s["artefactAnalysisSystemPromptInstruction"].as_str().unwrap_or("").trim(),
+        "partitionSystemPrompt":
+            s["partitionSystemPromptInstruction"].as_str().unwrap_or("").trim(),
         "artefactColumns": columns,
     }))
     .expect("artefact shape");
@@ -466,7 +384,6 @@ async fn live_pipeline_probe() {
         Some(emb.clone()),
         Some(net_count),
         Some(shortlist_count),
-        Some(true),
     )
     .await
     .map(|r| {
@@ -523,6 +440,15 @@ async fn live_pipeline_probe() {
     println!(
         "\n══════════════ per-component candidate nets (cosine, top {shortlist_count}) ══════════════"
     );
+    // catalogue_artefact consumed the first handle; the reprint leg logs on a
+    // fresh clone of the same mock app.
+    let reprint_handle = app.handle().clone();
+    let logger = super::EmbedCallLogger {
+        app: &reprint_handle,
+        row_id: "probe-job",
+        stages: &super::stage_plan(&fields, true, true),
+        nodes: &super::node_plan(&super::stage_plan(&fields, true, true)),
+    };
     match super::resolve_vocab_fields(
         &emb,
         &fields,
@@ -530,7 +456,7 @@ async fn live_pipeline_probe() {
         &parsed.extractions,
         Some(&image),
         net_count,
-        shortlist_count,
+        &logger,
     )
     .await
     {

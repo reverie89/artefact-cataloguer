@@ -7,11 +7,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Which API family a provider speaks. Determines both the auth header(s) and
-/// the endpoint paths used for completion + models calls.
+/// the endpoint paths used for completion + models calls. Fields carrying
+/// `#[serde(default)]` read older `settings.json` files that predate the key:
+/// the absent key deserializes to the documented default.
 #[derive(Deserialize, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ApiFormat {
     /// OpenAI-compatible: `Authorization: Bearer <key>`, `/chat/completions`,
-    /// `/models`. The default (and only option before this field existed).
+    /// `/models`. The default.
     #[serde(rename = "openai")]
     #[default]
     OpenAi,
@@ -41,9 +43,8 @@ pub enum ApiFormat {
     Custom,
 }
 
-/// Custom format only: what the request body is. `Json` (the default, and
-/// every provider saved before this field existed) POSTs the JSON message
-/// template; `Multipart` POSTs a `multipart/form-data` form.
+/// Custom format only: what the request body is. `Json` (the default) POSTs
+/// the JSON message template; `Multipart` POSTs a `multipart/form-data` form.
 #[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum CustomBodyKind {
     #[serde(rename = "json")]
@@ -152,14 +153,17 @@ pub struct Provider {
     /// Optional; older providers without the field default to OpenAI format.
     #[serde(rename = "apiFormat", default)]
     pub api_format: ApiFormat,
-    /// Reasoning effort for thinking-capable models; `None` (and any provider
-    /// saved before this field existed) sends no thinking fields.
+    /// Reasoning effort for thinking-capable models; `None` sends no thinking
+    /// fields.
     #[serde(rename = "thinking", default)]
     pub thinking: Option<ThinkingEffort>,
     /// Custom format only: header name carrying the API key. Empty (and every
     /// other format) = `Authorization: Bearer <key>`.
     #[serde(rename = "authHeader", default)]
     pub auth_header: String,
+    /// Optional requests-per-minute cap; 0 = unpaced (see `ratelimit`).
+    #[serde(rename = "requestsPerMinute", default)]
+    pub requests_per_minute: u32,
     /// Custom format only: the user-typed JSON request body; the tokens
     /// `{{input}}`/`{{image}}`/`{{mime}}` are replaced (see
     /// `build_custom_body`). Empty for other formats, which build their
@@ -196,10 +200,20 @@ pub struct FieldSpec {
     pub vocab_source_ids: Vec<String>,
     /// How many distinct components the AI picks the top term for: 1 = single
     /// (only the top match), 2+ = one top match per component (validation
-    /// shortlists `shortlist_count` candidates per component), 0 = unlimited.
+    /// judges the field's full net; the review UI shortlists
+    /// `shortlist_count` alternates per component), 0 = unlimited.
     /// Only meaningful for vocab-type fields.
     #[serde(rename = "maxComponents", default = "default_one")]
     pub max_components: u32,
+    /// Per-field retrieval-net override: candidates the embedding search
+    /// returns per component before fusion. `None` = the run's global
+    /// `netCount`.
+    #[serde(rename = "netCount", default)]
+    pub net_count: Option<usize>,
+    /// Per-field shortlist override: alternates per kind in the review UI.
+    /// `None` = the run's global `shortlistCount`.
+    #[serde(rename = "shortlistCount", default)]
+    pub shortlist_count: Option<usize>,
 }
 
 fn default_one() -> u32 {
@@ -220,19 +234,25 @@ pub(crate) struct ResolvedVocab {
 }
 
 /// One component's candidate list: the component's own text (one partition
-/// part) and its shortlisted candidates.
+/// part) and its full candidate net — the whole fused pool up to the field's
+/// effective net count. The validation judge sees every candidate; the review
+/// UI slices each group to the field's shortlist count for alternates.
 pub(crate) struct ComponentNet {
     pub extraction: String,
     pub candidates: Vec<NetCandidate>,
 }
 
-/// One shortlisted candidate with its cosine score and its embedding (the
-/// vector feeds the near-duplicate gate; the prompt path reads term only).
+/// One candidate with its cosine score, its embedding (the vector feeds the
+/// near-duplicate gate), and its context — the row's `embed_text` minus the
+/// term itself, i.e. the definition/synonym/scope-note text that reached the
+/// embedding. The validation prompt renders it after the term so the judge
+/// can adjudicate ambiguous terms on meaning, not the label string alone.
 #[derive(Clone)]
 pub(crate) struct NetCandidate {
     pub term: String,
     pub score: f32,
     pub vector: Vec<f32>,
+    pub context: String,
 }
 
 /// One configured artefact-file column, as seen by the artefact-analysis prompt.
@@ -261,20 +281,22 @@ pub struct ArtefactInput {
     /// prose.
     #[serde(rename = "artefactAnalysisSystemPrompt", default)]
     pub artefact_analysis_system_prompt: String,
+    /// The partition judge's prompt: persona + component-definition preamble.
+    /// The per-field component list, the `<artefact_file>` record, and the
+    /// `<components>` reply contract are appended by Rust at runtime. Empty
+    /// omits the preamble section (the TS side seeds the default text).
+    #[serde(rename = "partitionSystemPrompt", default)]
+    pub partition_system_prompt: String,
+    /// The image column's prompt instruction: guidance for the internal
+    /// `<image_description>` tag. Empty falls back to
+    /// `prompt::IMAGE_DESCRIPTION_FALLBACK` (the fallback's single owner is
+    /// `build_unified_prompt`).
+    #[serde(rename = "imagePrompt", default)]
+    pub image_prompt: String,
     /// The configured artefact-file columns with their optional per-column
     /// prompts. Used to seed the per-column guidance block in artefact analysis.
     #[serde(rename = "artefactColumns", default)]
     pub artefact_columns: Vec<ArtefactColumnSpec>,
-    /// **Deprecated** (kept for `settings.json` serde back-compat; the frontend
-    /// no longer sends it). Was Part 1 of the old Call-2 cataloguing instruction.
-    #[serde(rename = "systemPrompt", default)]
-    #[allow(dead_code)]
-    pub system_prompt: String,
-    /// **Deprecated** (kept for serde back-compat). Was the old JSON output
-    /// contract; replaced by the fixed XML contract now built in Rust.
-    #[serde(rename = "systemPromptContract", default)]
-    #[allow(dead_code)]
-    pub system_prompt_contract: String,
 }
 
 /// One ranked suggestion returned per field. `similarity` is the cosine score
@@ -305,11 +327,10 @@ pub struct CatalogueResult {
     pub field_results: std::collections::BTreeMap<String, Vec<Suggestion>>,
 }
 
-/// Result of a successful connection test: a status line plus the model ids the
-/// endpoint advertises (used to populate the model dropdown in the UI).
+/// Result of a successful connection test: the model ids the endpoint
+/// advertises (used to populate the model dropdown in the UI).
 #[derive(Serialize)]
 pub struct ConnectionTest {
-    pub ok: String,
     pub models: Vec<String>,
 }
 
@@ -324,6 +345,8 @@ pub(crate) mod fixtures {
             prompt: String::new(),
             vocab_source_ids: Vec::new(),
             max_components: 1,
+            net_count: None,
+            shortlist_count: None,
         }
     }
 
@@ -334,6 +357,8 @@ pub(crate) mod fixtures {
             prompt: String::new(),
             vocab_source_ids: Vec::new(),
             max_components: 1,
+            net_count: None,
+            shortlist_count: None,
         }
     }
 

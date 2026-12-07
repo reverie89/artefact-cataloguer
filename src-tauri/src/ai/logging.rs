@@ -10,7 +10,8 @@ use tauri::{AppHandle, Emitter, Runtime};
 use super::transport::APP_USER_AGENT;
 
 /// Event name for the curated run-activity stream that powers the Logs Viewer
-/// drawer. `do_completion` logs the chat-completions request/response here.
+/// drawer. `do_completion` logs the chat-completion requests here;
+/// `ai::EmbedCallLogger` logs the embeddings requests under the same contract.
 const LOG_STAGE_EVENT: &str = "ac-logs";
 
 /// Mask a secret for logging: keep the last 4 chars, hide the rest. Mirrors the
@@ -116,8 +117,9 @@ fn is_likely_base64(s: &str) -> bool {
 
 /// Verbose HTTP/row envelope attached to a Logs Viewer stage event. Auth
 /// values are masked before emission (reusing `mask_secret`), so nothing
-/// sensitive is leaked.
-#[derive(Serialize, Clone)]
+/// sensitive is leaked. Every field is optional; construct with
+/// `..Default::default()` and set only the fields the call carries.
+#[derive(Serialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct VerbosePayload {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -134,6 +136,10 @@ pub(crate) struct VerbosePayload {
     pub(crate) job_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) description: Option<String>,
+    /// The model that actually answered, from the response's `model` field —
+    /// routed endpoints may resolve the requested model to something else.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) error: Option<String>,
 }
@@ -169,9 +175,57 @@ pub(crate) struct PipelineStageEvent {
     pub(crate) verbose: Option<VerbosePayload>,
 }
 
+/// A busy (`postSent`) event announcing one call's request envelope; the
+/// caller fills the verbose method/url/headers/body. The renderer resolves
+/// this dot when the terminal event of the same `job_group` lands.
+pub(crate) fn busy_call_event(
+    job_group: String,
+    row_id: Option<String>,
+    label: Option<String>,
+    detail: Option<String>,
+    verbose: VerbosePayload,
+) -> PipelineStageEvent {
+    PipelineStageEvent {
+        stage: "postSent",
+        job_group,
+        row_id,
+        status: "busy",
+        label,
+        detail,
+        elapsed_ms: None,
+        verbose: Some(verbose),
+    }
+}
+
+/// A terminal event resolving one call's busy dot: `done`/`ok` on success,
+/// `failed`/`fail` on error. A call whose HTTP succeeded but whose payload
+/// failed to parse logs `done`/`ok` with the parse error in the verbose
+/// payload — the request itself succeeded.
+pub(crate) fn terminal_call_event(
+    ok: bool,
+    job_group: String,
+    row_id: Option<String>,
+    label: Option<String>,
+    detail: Option<String>,
+    elapsed_ms: Option<u64>,
+    verbose: VerbosePayload,
+) -> PipelineStageEvent {
+    PipelineStageEvent {
+        stage: if ok { "done" } else { "failed" },
+        job_group,
+        row_id,
+        status: if ok { "ok" } else { "fail" },
+        label,
+        detail,
+        elapsed_ms,
+        verbose: Some(verbose),
+    }
+}
+
 /// Per-record pipeline position, emitted on `"ac-catalogue-progress"` at each
-/// stage start of `catalogue_artefact`. `step`/`total` are discrete stages —
-/// the long steps are single LLM calls, so no finer unit is honest.
+/// stage start of `catalogue_artefact`. `step`/`total` are 1-based positions
+/// in the run's node plan (`ai::node_plan`): the same walk the renderer's
+/// Pipeline tab shows for one record, so the row counter and the tab agree.
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CatalogueProgressEvent {
@@ -179,6 +233,13 @@ pub(crate) struct CatalogueProgressEvent {
     pub(crate) job_id: String,
     pub(crate) step: usize,
     pub(crate) total: usize,
+    /// The stage that just started (`stage_plan` id: `analysis`/`parse`/
+    /// `partition`/`retrieval`/`validation`), so the renderer can name nodes
+    /// without duplicating the plan gates.
+    pub(crate) stage: &'static str,
+    /// The run's full stage sequence, in execution order — the plan itself
+    /// (no `parse`; the renderer composes node names from these ids).
+    pub(crate) stages: Vec<&'static str>,
 }
 
 /// Emit a pipeline-stage event to the renderer. Best-effort: a logging failure
@@ -200,6 +261,8 @@ pub(crate) fn emit_catalogue_progress<R: Runtime>(
     job_id: &str,
     step: usize,
     total: usize,
+    stage: &'static str,
+    stages: &[&'static str],
 ) {
     let _ = app.emit(
         CATALOGUE_PROGRESS_EVENT,
@@ -207,6 +270,8 @@ pub(crate) fn emit_catalogue_progress<R: Runtime>(
             job_id: job_id.to_string(),
             step,
             total,
+            stage,
+            stages: stages.to_vec(),
         },
     );
 }

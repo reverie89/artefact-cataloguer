@@ -1,6 +1,6 @@
 // Frontend wrapper around the Rust AI commands. Cataloguing runs on the Rust
-// side (keys never touch the renderer, no CORS). Errors propagate so callers
-// can surface them — there is no demo fallback.
+// side (the renderer never contacts a provider, so no CORS). Errors propagate
+// so callers can surface them — there is no demo fallback.
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -24,6 +24,8 @@ interface RustProvider {
   thinking: ThinkingEffort | null;
   /** Custom format only: header name carrying the API key; empty = Bearer. */
   authHeader: string;
+  /** Requests-per-minute cap; 0 = unpaced. */
+  requestsPerMinute: number;
   /** Custom format only: the JSON request body with an {{input}} token. */
   bodyTemplate: string;
 }
@@ -37,6 +39,7 @@ function toRustProvider(provider: Provider): RustProvider {
     apiFormat: provider.apiFormat ?? "openai",
     thinking: provider.thinking ?? null,
     authHeader: provider.authHeader ?? "",
+    requestsPerMinute: provider.requestsPerMinute ?? 0,
     bodyTemplate: provider.bodyTemplate ?? "",
   };
 }
@@ -48,6 +51,58 @@ function toRustProvider(provider: Provider): RustProvider {
  * genuine failure by comparing the rejection's message against this.
  */
 export const CANCEL_ERROR = "__ac_cancelled__";
+
+/** Mirror of the Rust base-URL gate (`validated_base_url` in
+ *  `src-tauri/src/ai/transport.rs`) so Save and Test Connection state the rule
+ *  before anything is stored or sent — Rust enforces it again on every
+ *  request. Returns the user-facing problem, or null when the address is
+ *  acceptable. */
+export function baseUrlProblem(raw: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(raw.trim().replace(/\/+$/, ""));
+  } catch {
+    return "Needs a valid URL starting with http:// or https://";
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") {
+    return "Only http:// and https:// addresses are allowed";
+  }
+  if (url.username || url.password) {
+    return "Remove the user:password part from the address";
+  }
+  if (!url.hostname) {
+    return "Needs a valid URL starting with http:// or https://";
+  }
+  if (url.protocol === "http:" && !plainHttpHost(url.hostname)) {
+    return "Base URL must be https:// — plain http is allowed only for localhost and LAN addresses";
+  }
+  return null;
+}
+
+/** True when `hostname` names localhost or a private LAN IP — the hosts a
+ *  plain `http://` base URL may point at (matches `plain_http_allowed` in
+ *  Rust: IPv4 loopback/link-local/RFC1918, IPv6 loopback/link-local/
+ *  unique-local). */
+function plainHttpHost(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase();
+  if (host === "localhost" || host.endsWith(".localhost")) return true;
+  const v4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (v4) {
+    const [a, b, c] = [Number(v4[1]), Number(v4[2]), Number(v4[3])];
+    return (
+      a === 127 ||
+      a === 10 ||
+      (a === 192 && b === 168) ||
+      (a === 172 && c >= 16 && c <= 31) ||
+      (a === 169 && b === 254)
+    );
+  }
+  if (host.includes(":")) {
+    // IPv6: loopback ::1, link-local fe80::/10, unique-local fc00::/7.
+    return host === "::1" || /^fe[89ab]/.test(host) || /^f[cd]/.test(host);
+  }
+  return false;
+}
 
 /** Shape returned by the Rust `test_connection` command. */
 interface RawConnectionTest {
@@ -63,23 +118,26 @@ interface RustField {
   /** Distinct components the AI picks the top term for: 1 = single,
    *  2+ = one per component, 0 = unlimited. */
   maxComponents: number;
+  /** Per-field retrieval-net override; null = the run's global net count. */
+  netCount: number | null;
+  /** Per-field shortlist override; null = the run's global shortlist count. */
+  shortlistCount: number | null;
 }
 
-interface RustEmbeddingProvider {
-  name: string;
-  baseUrl: string;
-  apiKey: string;
-  model: string;
-  apiFormat: string;
-}
-
-function toRustEmbeddingProvider(provider: EmbeddingProvider): RustEmbeddingProvider {
+/** The embedding-provider payload every embedding command takes — one mapper
+ *  for the catalogue run, vocabulary sync and Test Connection. The custom-only
+ *  fields ride along for every format; Rust reads them only for `custom`. */
+export function toRustEmbeddingProvider(provider: EmbeddingProvider) {
   return {
     name: provider.name,
     baseUrl: provider.baseUrl,
     apiKey: provider.apiKey,
     model: provider.model,
     apiFormat: provider.apiFormat ?? "openai",
+    authHeader: provider.authHeader ?? "",
+    requestsPerMinute: provider.requestsPerMinute ?? 0,
+    textTemplate: provider.textTemplate ?? "",
+    imageTemplate: provider.imageTemplate ?? "",
   };
 }
 
@@ -91,10 +149,18 @@ interface RustArtefactColumn {
 interface RustArtefact {
   record: Record<string, string>;
   imagePath: string | null;
-  /** The unified artefact-analysis prompt (persona + output-format preamble).
+  /** The unified artefact-analysis prompt (persona + judgement guidance).
    *  The XML field enumeration and `<artefact_file>` record block are appended
    *  by Rust. */
   artefactAnalysisSystemPrompt: string;
+  /** The partition judge's preamble (persona + component-definition prose).
+   *  The per-field component list, record block, and `<components>` reply
+   *  contract are appended by Rust. */
+  partitionSystemPrompt: string;
+  /** The image column's prompt instruction — guidance for the internal
+   *  `<image_description>` tag. Empty falls back to Rust's built-in wording
+   *  (single fallback owner: `build_unified_prompt`). */
+  imagePrompt: string;
   artefactColumns: RustArtefactColumn[];
 }
 
@@ -228,12 +294,16 @@ export function providerEndpoints(provider: Pick<Provider, "baseUrl" | "apiForma
 }
 
 /** Per-record pipeline position emitted by Rust onto `"ac-catalogue-progress"`
- *  at each catalogue stage start (stage list: ai.rs `stage_plan`). `jobId`
- *  mirrors the invoke's `jobId` so concurrent runs can be told apart. */
+ *  at each catalogue stage start (stage list: ai.rs `stage_plan`; `step`/
+ *  `total` count the run's nodes per ai.rs `node_plan`). `jobId` mirrors the
+ *  invoke's `jobId` so concurrent runs can be told apart. `stage` names the
+ *  node that just started; `stages` is the run's full stage plan. */
 interface CatalogueProgressEvent {
   jobId: string;
   step: number;
   total: number;
+  stage: string;
+  stages: string[];
 }
 
 /**
@@ -259,7 +329,7 @@ export async function catalogueArtefact(
   imagePath: string | undefined,
   settings: Settings,
   cancelKey: string,
-  onProgress?: (p: { step: number; total: number }) => void
+  onProgress?: (p: { step: number; total: number; stage: string; stages: string[] }) => void
 ): Promise<Record<string, AiSuggestion[]>> {
   const rustFields: RustField[] = fields.map((f) => ({
     name: f.name,
@@ -271,14 +341,22 @@ export async function catalogueArtefact(
     // is active by call time.
     vocabSourceIds: vocabSourceIdsForRetrieval(f, settings),
     maxComponents: f.maxComponents,
+    netCount: f.netCount ?? null,
+    shortlistCount: f.shortlistCount ?? null,
   }));
   const rustArtefact: RustArtefact = {
     record: recordForAI(record, settings.artefactFields || []),
     imagePath: imagePath || null,
-    // The unified artefact-analysis prompt: persona + output-format preamble.
+    // The unified artefact-analysis prompt: persona only — the reply contract
     // Rust appends the XML field enumeration and the <artefact_file> record
     // block.
     artefactAnalysisSystemPrompt: settings.artefactAnalysisSystemPromptInstruction?.trim() || "",
+    // The partition judge's preamble; Rust appends the field list, record, and
+    // <components> reply contract.
+    partitionSystemPrompt: settings.partitionSystemPromptInstruction?.trim() || "",
+    // The image column's description guidance; empty → Rust's built-in hint.
+    imagePrompt:
+      (settings.artefactFields || []).find((f) => f.role === "image")?.prompt?.trim() || "",
     artefactColumns: aiIncludedColumns(settings),
   };
   const embProvider = activeEmbeddingProvider(settings);
@@ -299,7 +377,6 @@ export async function catalogueArtefact(
       embeddingProvider: embProvider ? toRustEmbeddingProvider(embProvider) : null,
       netCount: settings.vocabNetCount,
       shortlistCount: settings.vocabShortlistCount,
-      validationEnabled: settings.validationEnabled,
     });
     return res.fieldResults || {};
   } finally {
@@ -333,6 +410,8 @@ export async function buildPromptPreview(settings: Settings): Promise<string> {
     record: {},
     imagePath: null,
     artefactAnalysisSystemPrompt: settings.artefactAnalysisSystemPromptInstruction?.trim() || "",
+    partitionSystemPrompt: settings.partitionSystemPromptInstruction?.trim() || "",
+    imagePrompt: (settings.artefactFields || []).find((f) => f.role === "image")?.prompt?.trim() || "",
     artefactColumns: [],
   };
   const columns: RustArtefactColumn[] = aiIncludedColumns(settings);
@@ -342,8 +421,40 @@ export async function buildPromptPreview(settings: Settings): Promise<string> {
     prompt: f.prompt,
     vocabSourceIds: [],
     maxComponents: f.maxComponents,
+    netCount: f.netCount ?? null,
+    shortlistCount: f.shortlistCount ?? null,
   }));
   return invoke<string>("build_artefact_analysis_prompt_preview", { columns, fields, artefact: rustArtefact });
+}
+
+/**
+ * Assemble the exact partition judge's prompt `catalogueArtefact` would send
+ * (the second AI call, when validation is on and multi-component vocab fields
+ * exist), without making any network call. Used by the Cataloguing Fields
+ * tab's prompt preview. Only multi-component vocab fields are passed — that is
+ * all the judge receives; the record is shown as a placeholder.
+ */
+export async function buildPartitionPromptPreview(settings: Settings): Promise<string> {
+  const rustArtefact: RustArtefact = {
+    record: {},
+    imagePath: null,
+    artefactAnalysisSystemPrompt: "",
+    partitionSystemPrompt: settings.partitionSystemPromptInstruction?.trim() || "",
+    imagePrompt: "",
+    artefactColumns: [],
+  };
+  const fields: RustField[] = (settings.fields || [])
+    .filter((f) => f.type === "vocab" && f.maxComponents !== 1)
+    .map((f) => ({
+      name: f.name,
+      type: f.type,
+      prompt: f.prompt,
+      vocabSourceIds: [],
+      maxComponents: f.maxComponents,
+      netCount: f.netCount ?? null,
+      shortlistCount: f.shortlistCount ?? null,
+    }));
+  return invoke<string>("build_partition_prompt_preview", { fields, artefact: rustArtefact });
 }
 
 /** Ping the provider (GET /models) to validate URL + key and fetch the model list. */
@@ -358,10 +469,33 @@ export async function testConnection(provider: Provider): Promise<RawConnectionT
  *  RawConnectionTest, plus the advertised image-input subset (`null` when the
  *  catalog carries no input-modality metadata, so capability is unknown rather
  *  than absent). */
-interface RawEmbeddingConnectionTest {
+export interface RawEmbeddingConnectionTest {
   ok: string;
   models: string[];
   image_input: string[] | null;
+  /** Why the selected model failed its check although the provider was
+   *  reached. The list is still returned so another model can be picked. */
+  error?: string;
+}
+
+/** The provider fields a Test Connection result rewrites. */
+type EmbeddingTestFields = Pick<EmbeddingProvider, "model" | "modelOptions" | "imageInputModels" | "connStatus">;
+
+/**
+ * Fold one Test Connection result into a provider. The list is applied
+ * whenever the provider served one — an empty `models` means no listing was
+ * available, so the card keeps its list and its model. The model is kept
+ * unless a fresh list excludes it. `connStatus` follows the model check: a
+ * failed check still refreshes the list, it only reports `err`.
+ */
+export function applyEmbeddingConnectionTest(entry: EmbeddingTestFields, res: RawEmbeddingConnectionTest): EmbeddingTestFields {
+  const listed = res.models.length > 0;
+  return {
+    model: listed && !res.models.includes(entry.model) ? "" : entry.model,
+    modelOptions: listed ? res.models : (entry.modelOptions ?? []),
+    imageInputModels: listed ? (res.image_input ?? null) : (entry.imageInputModels ?? null),
+    connStatus: res.error ? "err" : "ok",
+  };
 }
 
 /**
@@ -388,15 +522,57 @@ export function selectedModelLacksImageInput(model: string, imageInputModels: st
 }
 
 /** Derive the live embeddings endpoint an embedding provider's calls hit —
- *  mirrors providerEndpoints for the chat provider list. */
+ *  mirrors providerEndpoints for the chat provider list. A custom provider is
+ *  POSTed its base URL as-is and has no model listing (empty `models`). */
 export function embeddingProviderEndpoints(provider: Pick<EmbeddingProvider, "baseUrl" | "apiFormat">): { embeddings: string; models: string } {
   const base = provider.baseUrl.replace(/\/$/, "");
   switch (provider.apiFormat ?? "openai") {
     case "gemini":
       return { embeddings: `${base}/v1beta/models`, models: `${base}/v1beta/models` };
+    case "custom":
+      return { embeddings: base, models: "" };
     default:
       return { embeddings: base, models: `${base}/models` };
   }
+}
+
+/** Every string value in a parsed JSON body, at any depth. Keys are skipped:
+ *  tokens are only substituted in values. */
+function jsonStringValues(v: unknown, out: string[] = []): string[] {
+  if (typeof v === "string") out.push(v);
+  else if (Array.isArray(v)) v.forEach((item) => jsonStringValues(item, out));
+  else if (v && typeof v === "object") Object.values(v).forEach((item) => jsonStringValues(item, out));
+  return out;
+}
+
+/**
+ * The first defect in a custom embedding provider's request template, or
+ * null. Rust is the authority (`embeddings::custom` raises the same rules at
+ * sync time); Save runs them so the card names the defect before a sync does.
+ */
+export function embeddingTemplateError(kind: "text" | "image", template: string): string | null {
+  const label = kind === "text" ? "Text request" : "Image request";
+  if (!template.trim()) return kind === "text" ? "Needs a text request" : "Needs an image request";
+  if (kind === "text" && (template.includes("{{image}}") || template.includes("{{mime}}"))) {
+    return "Text request carries texts only — remove {{image}} and {{mime}}";
+  }
+  if (kind === "image" && template.includes("{{input}}")) {
+    return "Image request can't use {{input}} — it carries an image";
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(template);
+  } catch {
+    return `${label} must be valid JSON`;
+  }
+  const strings = jsonStringValues(parsed);
+  if (kind === "image") {
+    return strings.some((s) => s.includes("{{image}}")) ? null : 'Image request must include "{{image}}"';
+  }
+  if (strings.includes("{{input}}")) return null;
+  return strings.some((s) => s.includes("{{input}}"))
+    ? 'Text request must use {{input}} as a whole value — it becomes the batch as a JSON array'
+    : 'Text request must include "{{input}}"';
 }
 
 /** Ping the embedding provider with a real 1-item embed call to validate URL +
@@ -404,13 +580,7 @@ export function embeddingProviderEndpoints(provider: Pick<EmbeddingProvider, "ba
  *  list. */
 export async function testEmbeddingConnection(provider: EmbeddingProvider): Promise<RawEmbeddingConnectionTest> {
   const res = await invoke<RawEmbeddingConnectionTest>("test_embedding_connection", {
-    provider: {
-      name: provider.name,
-      baseUrl: provider.baseUrl,
-      apiKey: provider.apiKey,
-      model: provider.model,
-      apiFormat: provider.apiFormat ?? "openai",
-    },
+    provider: toRustEmbeddingProvider(provider),
   });
   return res;
 }
@@ -422,7 +592,7 @@ export function activeEmbeddingProvider(settings: Settings): EmbeddingProvider |
 }
 
 /** True when a usable provider is configured and active. */
-export function hasProvider(settings: Settings): settings is Settings & { activeProvider: string } {
+export function hasProvider(settings: Settings): boolean {
   return !!activeProvider(settings);
 }
 

@@ -1,7 +1,7 @@
-// Expanded request/response envelope for one Logs Viewer row, extracted from
-// LogsViewer.tsx so the drawer's table rendering stays lean. Pure
+// Expanded request/response envelope for one Logs Viewer row. Pure
 // presentation over the captured `LogVerbose` payload — no state.
 
+import { KeyValueTable, type KeyValueEntry } from "@/components/common/KeyValueTable";
 import { cn, formatDuration } from "@/lib/utils";
 import type { LogVerbose } from "../../lib/logs";
 
@@ -14,6 +14,13 @@ function safeStringify(value: unknown): string {
   } catch {
     return String(value);
   }
+}
+
+/** One section's lines as a key→value table; values keep their line breaks. */
+function DetailTable({ entries }: { entries: KeyValueEntry[] }) {
+  return (
+    <KeyValueTable density="compact" labelWidth="w-24" valueClassName="whitespace-pre-wrap" entries={entries} />
+  );
 }
 
 /** Expanded HTTP/row envelope rendered beneath a clicked table row. */
@@ -37,72 +44,70 @@ export function LogsVerboseBlock({
   const hasRecord = Boolean(verbose.record && Object.keys(verbose.record).length);
   const hasMissing = Boolean(verbose.missingColumns && verbose.missingColumns.length);
   const hasDiscarded = Boolean(verbose.discardedColumns && Object.keys(verbose.discardedColumns).length);
+  const entries = (record: Record<string, string>): KeyValueEntry[] =>
+    Object.entries(record).map(([k, v]) => ({ key: k, label: k, value: v }));
 
   return (
     <div className="bg-background rounded-md border p-2.5 text-[11.5px] leading-relaxed">
       {hasStage && (
         <div className={cn((hasRequest || hasResponse || hasDescription || hasRecord || hasMissing || hasDiscarded) && "mb-2")}>
-          {label && <Line label="stage" value={label} />}
-          {detail && <Line label="detail" value={detail} />}
+          <DetailTable
+            entries={[
+              ...(label ? [{ key: "stage", label: "stage", value: label }] : []),
+              ...(detail ? [{ key: "detail", label: "detail", value: detail }] : []),
+            ]}
+          />
         </div>
       )}
       {hasRequest && (
         <div className={cn((hasResponse || hasDescription || hasRecord || hasMissing || hasDiscarded) && "mb-2")}>
           <div className="text-primary mb-1 font-semibold">Request</div>
-          {verbose.method && verbose.url && <Line label={verbose.method} value={verbose.url} />}
-          {verbose.headers && <Line label="headers" value={verbose.headers.map(([k, v]) => `${k}: ${v}`).join("\n")} />}
-          {verbose.body !== undefined && (
-            <Line label="body" value={safeStringify(verbose.body)} />
-          )}
+          <DetailTable
+            entries={[
+              ...(verbose.method && verbose.url ? [{ key: "url", label: verbose.method, value: verbose.url }] : []),
+              ...(verbose.headers ? [{ key: "headers", label: "headers", value: verbose.headers.map(([k, v]) => `${k}: ${v}`).join("\n") }] : []),
+              ...(verbose.body !== undefined ? [{ key: "body", label: "body", value: safeStringify(verbose.body) }] : []),
+            ]}
+          />
         </div>
       )}
       {hasResponse && (
         <div className={cn((hasDescription || hasRecord || hasMissing || hasDiscarded) && "mb-2")}>
           <div className="text-primary mb-1 font-semibold">Response</div>
-          {verbose.status !== undefined && <Line label="status" value={verbose.status} />}
-          {elapsedMs !== undefined && <Line label="elapsed" value={formatDuration(elapsedMs)} />}
-          {verbose.jobId && <Line label="job_id" value={verbose.jobId} />}
-          {verbose.error && <Line label="error" value={verbose.error} />}
+          <DetailTable
+            entries={[
+              ...(verbose.status !== undefined ? [{ key: "status", label: "status", value: verbose.status }] : []),
+              ...(elapsedMs !== undefined ? [{ key: "elapsed", label: "elapsed", value: formatDuration(elapsedMs) }] : []),
+              ...(verbose.jobId ? [{ key: "job_id", label: "job_id", value: verbose.jobId }] : []),
+              ...(verbose.error ? [{ key: "error", label: "error", value: verbose.error }] : []),
+            ]}
+          />
         </div>
       )}
       {hasDescription && (
         <div className={cn((hasRecord || hasMissing || hasDiscarded) && "mb-2")}>
           <div className="text-primary mb-1 font-semibold">Model output</div>
-          <Line label="text" value={verbose.description} />
+          <DetailTable entries={[{ key: "text", label: "text", value: verbose.description }]} />
         </div>
       )}
       {hasRecord && (
         <div className={cn((hasMissing || hasDiscarded) && "mb-2")}>
           <div className="text-primary mb-1 font-semibold">Source fields</div>
-          {Object.entries(verbose.record!).map(([k, v]) => (
-            <Line key={k} label={k} value={v} />
-          ))}
+          <DetailTable entries={entries(verbose.record!)} />
         </div>
       )}
       {hasMissing && (
         <div className={cn(hasDiscarded && "mb-2")}>
           <div className="text-destructive mb-1 font-semibold">Missing columns</div>
-          <Line label="missing" value={verbose.missingColumns!.join(", ")} />
+          <DetailTable entries={[{ key: "missing", label: "missing", value: verbose.missingColumns!.join(", ") }]} />
         </div>
       )}
       {hasDiscarded && (
         <div>
-          <div className="text-amber-600 dark:text-amber-400 mb-1 font-semibold">Discarded fields</div>
-          {Object.entries(verbose.discardedColumns!).map(([k, v]) => (
-            <Line key={k} label={k} value={v} />
-          ))}
+          <div className="text-warning mb-1 font-semibold">Discarded fields</div>
+          <DetailTable entries={entries(verbose.discardedColumns!)} />
         </div>
       )}
-    </div>
-  );
-}
-
-/** One label/value row inside a verbose block. */
-function Line({ label, value }: { label: string; value: React.ReactNode }) {
-  return (
-    <div className="mb-0.5 flex gap-2">
-      <span className="text-muted-foreground w-16 shrink-0">{label}</span>
-      <span className="min-w-0 break-words whitespace-pre-wrap">{value}</span>
     </div>
   );
 }

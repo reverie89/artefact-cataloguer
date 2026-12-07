@@ -21,6 +21,9 @@ export interface LogVerbose {
   /** Raw HTTP response body (on failure) or the trimmed model answer text
    *  (on success) — whichever the caller captured for debugging. */
   description?: string;
+  /** The model that actually answered (response `model` field) — routed
+   *  endpoints may resolve the requested model to something else. */
+  model?: string;
   error?: string;
   /** Source-record fields for an uploaded/parse row, for context. */
   record?: Record<string, string>;
@@ -53,7 +56,10 @@ export interface LogEvent {
   verbose?: LogVerbose;
 }
 
-const MAX_EVENTS = 500;
+/** High enough that a typical run's per-record history survives in full —
+ *  the Pipeline tab's pager reads this stream for older records, so the cap
+ *  must not evict a finished record's call events while newer ones stream. */
+export const MAX_EVENTS = 2000;
 
 // Module-level store. `events` is reassigned (not mutated) on push/clear so
 // `useSyncExternalStore` sees a referentially-new snapshot only on change.
@@ -65,10 +71,18 @@ function emit(): void {
   for (const l of listeners) l();
 }
 
-function nowTs(): string {
+/** Local wall-clock ms since midnight — the single basis for the log stamp
+ *  (`nowTs`) and the pipeline stopwatch, so the two clocks can never disagree
+ *  (one drifting to UTC would desync stamps from elapsed times). */
+export function localWallClockMs(): number {
   const d = new Date();
+  return ((d.getHours() * 60 + d.getMinutes()) * 60 + d.getSeconds()) * 1000 + d.getMilliseconds();
+}
+
+function nowTs(): string {
+  const ms = localWallClockMs();
   const p = (n: number, w = 2) => String(n).padStart(w, "0");
-  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${p(d.getMilliseconds(), 3)}`;
+  return `${p(Math.floor(ms / 3_600_000))}:${p(Math.floor(ms / 60_000) % 60)}:${p(Math.floor(ms / 1000) % 60)}.${p(ms % 1000, 3)}`;
 }
 
 /** Append one activity entry; drops the oldest once the cap is reached. When
