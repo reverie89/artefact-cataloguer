@@ -65,7 +65,6 @@ pub fn load_state() -> StateBundle {
     match fs::read_to_string(&path) {
         Ok(text) => match serde_json::from_str::<StateBundle>(&text) {
             Ok(mut b) => {
-                normalize_prompt_settings(&mut b.settings);
                 // Reattach API keys from the .env file beside the binary
                 // (migrating from the OS keychain or leftover plaintext on
                 // first load). Keys are never persisted in settings.json.
@@ -74,8 +73,7 @@ pub fn load_state() -> StateBundle {
             }
             Err(e) => {
                 // Preserve the user's data for inspection instead of discarding it.
-                let backup =
-                    path.with_extension(format!("json.corrupt-{}", chrono_system_timestamp()));
+                let backup = path.with_extension(format!("json.corrupt-{}", epoch_timestamp()));
                 let _ = fs::write(&backup, &text);
                 eprintln!(
                     "[artefact] settings.json failed to parse ({e}); backed up to {} and booting into defaults",
@@ -84,14 +82,20 @@ pub fn load_state() -> StateBundle {
                 StateBundle::default()
             }
         },
-        Err(_) => StateBundle::default(),
+        // NotFound is the normal first run — defaults. Any other read failure
+        // (permissions, locked file) still boots into defaults but says so:
+        // a settings file that exists yet can't be read is a real problem.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => StateBundle::default(),
+        Err(e) => {
+            eprintln!("[artefact] settings.json could not be read ({e}); booting into defaults");
+            StateBundle::default()
+        }
     }
 }
 
-/// A best-effort UTC timestamp for naming corrupt-settings backups. Uses only
-/// `std` (format `YYYYMMDD-HHMMSS`) so no time crate is pulled in for this edge
-/// case.
-fn chrono_system_timestamp() -> String {
+/// A best-effort UTC timestamp (epoch seconds) for naming corrupt-settings
+/// backups. Uses only `std` so no time crate is pulled in for this edge case.
+fn epoch_timestamp() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -102,14 +106,17 @@ fn chrono_system_timestamp() -> String {
 /// Atomically write the full bundle back to disk (temp file + rename) so a
 /// crash mid-write cannot corrupt the settings file.
 #[tauri::command]
-pub fn save_state(mut bundle: StateBundle) -> Result<(), String> {
+/// Async so the secret-store round-trip and the fsync'd write run on the async
+/// runtime — a sync command would execute them on the main thread and freeze
+/// the whole UI for the duration (the debounced saver fires this after every
+/// settings change).
+pub async fn save_state(mut bundle: StateBundle) -> Result<(), String> {
     let path = settings_path();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    normalize_prompt_settings(&mut bundle.settings);
-    // Move API keys into the OS keychain and scrub them from the JSON so
-    // settings.json never holds a key in cleartext. On a keychain failure the
+    // Move API keys into the `.env` file and scrub them from the JSON so
+    // settings.json never holds a key in cleartext. On a store failure the
     // key is left in place (graceful degradation) rather than being dropped.
     crate::secrets::scrub(&mut bundle.settings);
     let text = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
@@ -137,180 +144,9 @@ impl Default for StateBundle {
     }
 }
 
-fn normalize_prompt_settings(settings: &mut Value) {
-    decode_string_at(settings, &["systemPromptInstruction"]);
-    decode_string_at(settings, &["systemPromptContractOverride"]);
-
-    let Some(fields) = settings.get_mut("fields").and_then(Value::as_array_mut) else {
-        return;
-    };
-    for field in fields {
-        decode_string_at(field, &["prompt"]);
-    }
-}
-
-fn decode_string_at(value: &mut Value, path: &[&str]) {
-    let mut current = value;
-    for key in path {
-        let Some(next) = current.get_mut(*key) else {
-            return;
-        };
-        current = next;
-    }
-
-    if let Some(text) = current.as_str().and_then(decode_escaped_prompt_text) {
-        *current = Value::String(text);
-    }
-}
-
-fn decode_escaped_prompt_text(text: &str) -> Option<String> {
-    if !text.contains('\\') {
-        return None;
-    }
-
-    let chars: Vec<char> = text.chars().collect();
-    let mut decoded = String::with_capacity(text.len());
-    let mut i = 0;
-    let mut changed = false;
-
-    while i < chars.len() {
-        let ch = chars[i];
-        if ch != '\\' {
-            decoded.push(ch);
-            i += 1;
-            continue;
-        }
-
-        let Some(next) = chars.get(i + 1).copied() else {
-            decoded.push(ch);
-            break;
-        };
-
-        let replacement = match next {
-            'n' => Some('\n'),
-            'r' => Some('\r'),
-            't' => Some('\t'),
-            'b' => Some('\u{0008}'),
-            'f' => Some('\u{000C}'),
-            '\\' => Some('\\'),
-            '"' => Some('"'),
-            _ => None,
-        };
-
-        if let Some(replacement) = replacement {
-            decoded.push(replacement);
-            changed = true;
-            i += 2;
-        } else if next == 'u' {
-            if let Some((replacement, consumed)) = decode_unicode_escape(&chars, i) {
-                decoded.push(replacement);
-                changed = true;
-                i += consumed;
-            } else {
-                decoded.push(ch);
-                decoded.push(next);
-                i += 2;
-            }
-        } else {
-            decoded.push(ch);
-            decoded.push(next);
-            i += 2;
-        }
-    }
-
-    changed.then_some(decoded)
-}
-
-fn decode_unicode_escape(chars: &[char], slash_index: usize) -> Option<(char, usize)> {
-    let high = parse_hex4(chars, slash_index + 2)?;
-
-    if (0xD800..=0xDBFF).contains(&high) {
-        let low_slash = slash_index + 6;
-        if chars.get(low_slash) != Some(&'\\') || chars.get(low_slash + 1) != Some(&'u') {
-            return None;
-        }
-        let low = parse_hex4(chars, low_slash + 2)?;
-        if !(0xDC00..=0xDFFF).contains(&low) {
-            return None;
-        }
-        let codepoint = 0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00);
-        return char::from_u32(codepoint).map(|ch| (ch, 12));
-    }
-
-    if (0xDC00..=0xDFFF).contains(&high) {
-        return None;
-    }
-
-    char::from_u32(high).map(|ch| (ch, 6))
-}
-
-fn parse_hex4(chars: &[char], start: usize) -> Option<u32> {
-    if start + 4 > chars.len() {
-        return None;
-    }
-    let mut value = 0;
-    for ch in &chars[start..start + 4] {
-        value = (value << 4) + ch.to_digit(16)?;
-    }
-    Some(value)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn normalizes_escaped_prompt_fields() {
-        let mut settings = serde_json::json!({
-            "systemPromptInstruction": "shared\\nline\\tindent",
-            "systemPromptContractOverride": "override\\nsecond line",
-            "fields": [
-                { "prompt": "first\\nsecond" },
-                { "prompt": "quote: \\\"term\\\"" },
-                { "prompt": "unicode: \\u03A9 \\uD83D\\uDCA0" }
-            ]
-        });
-
-        normalize_prompt_settings(&mut settings);
-
-        assert_eq!(
-            settings["systemPromptInstruction"].as_str(),
-            Some("shared\nline\tindent")
-        );
-        assert_eq!(
-            settings["systemPromptContractOverride"].as_str(),
-            Some("override\nsecond line")
-        );
-        assert_eq!(
-            settings["fields"][0]["prompt"].as_str(),
-            Some("first\nsecond")
-        );
-        assert_eq!(
-            settings["fields"][1]["prompt"].as_str(),
-            Some("quote: \"term\"")
-        );
-        assert_eq!(
-            settings["fields"][2]["prompt"].as_str(),
-            Some("unicode: \u{03A9} \u{1F4A0}")
-        );
-    }
-
-    #[test]
-    fn leaves_non_prompt_strings_unchanged() {
-        let mut settings = serde_json::json!({
-            "fields": [
-                { "name": "literal\\nname", "prompt": "prompt" }
-            ]
-        });
-
-        normalize_prompt_settings(&mut settings);
-
-        assert_eq!(
-            settings["fields"][0]["name"].as_str(),
-            Some("literal\\nname")
-        );
-        assert_eq!(settings["fields"][0]["prompt"].as_str(), Some("prompt"));
-    }
 
     #[test]
     fn bundle_without_width_keys_parses_with_defaults() {
