@@ -1,4 +1,4 @@
-// Data model types — mirror the reference app's shapes.
+// Data model types shared by the renderer's state, drafts, schema and UI.
 
 export type FieldType = "open" | "vocab";
 
@@ -36,10 +36,17 @@ export type ThinkingEffort = "low" | "medium" | "high";
  *  record); it only applies while `includeForAI` is on. `includeInExport`
  *  controls whether this column is written as a leading column in the
  *  exported spreadsheet, before the catalogue fields; an image column's bytes
- *  are embedded per row. */
+ *  are embedded per row. The image column ignores `includeForAI`: its bytes
+ *  always reach the model (the UI pins the control to "Always on"). */
 export interface ArtefactField {
   id: string;
   name: string;
+  /** The column's purpose. `"image"` marks the single image column: its
+   *  header is matched at import (name is freely editable to fit the sheet),
+   *  its embedded bytes are extracted per row and always sent to the AI, and
+   *  it cannot be deleted. Exactly one column carries it; `"value"` is the
+   *  ordinary record column. */
+  role: "value" | "image";
   description: string;
   prompt: string;
   /** Whether this column's values are sent to the AI in the artefact-analysis
@@ -61,14 +68,21 @@ export interface CatalogueField {
   id: string;
   name: string;
   type: FieldType;
-  layout: string;
   prompt: string;
   vocabSources: string[]; // ids into Settings.vocabSources
   /** Vocab-type fields only: how many distinct components the AI picks the
    *  top term for. 1 = single (only the top match); 2+ = one top match per
-   *  component (validation shortlists shortlist-count candidates per
-   *  component); 0 = unlimited. */
+   *  component (validation judges the field's full candidate net; the review
+   *  UI shows shortlist-count alternates per component); 0 = unlimited. */
   maxComponents: number;
+  /** Vocab-type fields only, optional: per-field retrieval-net override
+   *  (candidates the embedding search returns per component before fusion).
+   *  null = use the global `Settings.vocabNetCount`. */
+  netCount: number | null;
+  /** Vocab-type fields only, optional: per-field shortlist override
+   *  (alternates per kind in the review dropdown). null = use the global
+   *  `Settings.vocabShortlistCount`. */
+  shortlistCount: number | null;
 }
 
 /** One raw file staged into a vocabulary source, persisted to disk beside the
@@ -79,22 +93,26 @@ export interface VocabSourceFile {
   filename: string;
   addedDate: string;
   sizeBytes: number;
-  /** Row count from the file's own last parse, if known — display only. */
+  /** Row count from the file's own last parse, if known — display only.
+   *  Every parsed row is synced (sync refuses problem rows). */
   rowCountLast?: number;
-  /** How many of those rows actually made it into the embedded index on the
-   *  last sync (after empty-term filtering and cross-file term dedup) — can
-   *  be lower than `rowCountLast`. Display only. */
-  rowCountSyncedLast?: number;
+  /** Per-file instructions steering the "Enrich empty cells" LLM pass.
+   *  Undefined = the shared default template (`DEFAULT_ENRICHMENT_GUIDANCE`). */
+  enrichmentGuidance?: string;
 }
 
-/** A column detected from the union of headers across a source's files
- *  (every column, including whichever one is currently used for ingestion).
- *  Controls whether that column's values feed the term's embedding text
- *  (retrieval only — the model is shown the term itself, never column
- *  values). */
+/** One column's job in a vocabulary source — the single control the file
+ *  editor's header picker edits. */
+export type VocabColumnRole = "term" | "label" | "enrich" | "off";
+
+/** A column detected from the union of headers across a source's files.
+ *  `term` is the identity column (always embedded; exactly one per source),
+ *  `enrich` columns feed the embedding and are the LLM's fill targets,
+ *  `label` is display-only in the picker, `off` columns are shown in the
+ *  file editor but unused. Derivations live in `vocabColumnRoles.ts`. */
 export interface VocabSourceField {
   name: string;
-  includeForAI: boolean;
+  role: VocabColumnRole;
 }
 
 /** Sync status of a vocabulary source's embedded index (see lib/vocab.ts /
@@ -117,17 +135,6 @@ export interface VocabSource {
   name: string;
   files: VocabSourceFile[];
   fields: VocabSourceField[];
-  /** Column (by name, from `fields`) whose value becomes the term/dedup key
-   *  LanceDB embeds and diffs by. `null` means "use the file's first column"
-   *  — the original hardcoded behaviour, kept as the default so sources
-   *  created before this field existed keep working unchanged. */
-  ingestionField: string | null;
-  /** Column whose value is shown as the primary label in the cataloguing
-   *  dropdown ("[label] [badge]"). `null` falls back to the resolved term. */
-  labelField: string | null;
-  /** Column whose value is shown as a secondary badge chip beside the label
-   *  in the cataloguing dropdown. `null` means no badge is shown. */
-  badgeField: string | null;
   embedding: VocabEmbeddingStatus;
 }
 
@@ -152,6 +159,8 @@ export interface Provider {
   /** Custom format only: header name carrying the API key. Empty/absent =
    *  `Authorization: Bearer <key>`. */
   authHeader?: string;
+  /** Optional cap on requests per minute to this provider; absent = unpaced. */
+  requestsPerMinute?: number;
   /** Custom format only: the user-typed JSON request body; `{{input}}` is
    *  replaced with the prompt text, `{{image}}`/`{{mime}}` carry the artefact
    *  image. Other formats build their bodies natively. */
@@ -165,7 +174,7 @@ export interface Provider {
 
 /** Which API family an embedding provider speaks. Anthropic has no
  *  embeddings API, so this is a subset of ApiFormat. */
-export type EmbeddingApiFormat = "openai" | "gemini";
+export type EmbeddingApiFormat = "openai" | "gemini" | "custom";
 
 /** An embedding-model provider configuration — mirrors Provider, but kept as
  *  a separate list since embeddings often run on a different vendor/endpoint
@@ -179,30 +188,44 @@ export interface EmbeddingProvider {
   model: string;
   modelOptions?: string[];
   /** Advertised model ids that accept image input, from the last Test
-   *  Connection — `undefined` when the catalog carries no input-modality
+   *  Connection — `null`/absent when the catalog carries no input-modality
    *  metadata (image capability unknown, no filtering/warning). */
-  imageInputModels?: string[];
+  imageInputModels?: string[] | null;
   apiFormat?: EmbeddingApiFormat;
   connStatus?: "ok" | "err" | "untested";
+  /** Optional cap on requests per minute to this provider; absent = unpaced. */
+  requestsPerMinute?: number;
+  /** Custom format only: header name carrying the API key. Empty/absent =
+   *  `Authorization: Bearer <key>`. */
+  authHeader?: string;
+  /** Custom format only: the JSON body for the batched text embed. `{{model}}`
+   *  takes the typed model and a whole-value `{{input}}` becomes the batch of
+   *  texts as a JSON array. */
+  textTemplate?: string;
+  /** Custom format only: the JSON body for the image embed; `{{image}}`
+   *  carries the artefact image as raw base64, with `{{mime}}`/`{{model}}`. */
+  imageTemplate?: string;
 }
 
 /** The whole persisted settings object. */
 export interface Settings {
   /** The unified artefact-analysis system prompt: the museum-cataloguing persona
-   *  + the output-format preamble (instructs the model to read `<artefact_file>`
-   *  and reply in XML). The dynamic per-field XML enumeration and the record
-   *  block are appended by Rust at runtime, so this holds only the
-   *  user-editable prose. Gated behind an Override in the UI (disabled by
+   *  and judgement guidance. The XML reply contract, the dynamic per-field
+   *  enumeration, and the record block are appended by Rust at runtime, so
+   *  this holds only the user-editable prose. Gated behind an Override in the UI (disabled by
    *  default). */
   artefactAnalysisSystemPromptInstruction: string;
+  /** The partition judge's preamble: persona + component-definition prose
+   *  opening the separate call that names each multi-component vocab field's
+   *  distinct components. The per-field component list, the record block, and
+   *  the `<components>` reply contract are appended by Rust at runtime.
+   *  Override-gated in the UI (Settings → Cataloguing Fields). */
+  partitionSystemPromptInstruction: string;
   /** Candidates the embedding search returns per vocab field before validation
    *  (the "net"). Default 20. */
   vocabNetCount: number;
-  /** Final picks per vocab field after validation (or cosine top-N when
-   *  validation is off). Default 3. */
+  /** Final picks per vocab field after validation. Default 3. */
   vocabShortlistCount: number;
-  /** Whether validation runs. Default false. */
-  validationEnabled: boolean;
   fields: CatalogueField[];
   vocabSources: VocabSource[];
   providers: Provider[];
@@ -210,6 +233,20 @@ export interface Settings {
   embeddingProviders: EmbeddingProvider[];
   activeEmbeddingProvider: string | null;
   artefactFields: ArtefactField[];
+  /** One-time migration done-flag: empty vocab-field prompts were seeded with
+   *  their counting definitions (see `seedEmptyVocabPrompts`). Once true the
+   *  backfill never re-runs, so a deliberately cleared prompt stays cleared. */
+  fieldPromptDefinitionsBackfilled: boolean;
+  /** One-time migration done-flag: the image column's empty prompt was seeded
+   *  with the default description guidance (see `withDefaultSettings`). Once
+   *  true the backfill never re-runs, so a prompt the user deliberately
+   *  cleared stays cleared (the Rust fallback wording applies instead). */
+  imageColumnPromptBackfilled: boolean;
+  /** Latest release version the update check has seen (empty = never checked).
+   *  Comparison-only — never rendered; the badge just reads "Update available".
+   *  Once this exceeds the installed version, startup skips the network check
+   *  until the installed build catches up. */
+  knownLatestVersion: string;
 }
 
 /** One row of the uploaded spreadsheet (one artefact). */

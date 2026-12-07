@@ -167,7 +167,9 @@ pub(crate) async fn drop_table_if_exists(db: &Connection, name: &str) -> Result<
 
 /// One candidate returned by a similarity search, ready to be merged with
 /// another modality's results (see M4/M5 in ai.rs) and formatted into the
-/// cataloguing prompt.
+/// cataloguing prompt. `Clone` so the per-source image hits (row-constant)
+/// can be cached and fused into every component group without re-searching.
+#[derive(Clone)]
 pub struct CandidateTerm {
     pub term: String,
     /// Cosine similarity (1.0 - distance). Fused by max cosine in
@@ -178,6 +180,22 @@ pub struct CandidateTerm {
     /// can measure picked terms against each other without re-querying
     /// LanceDB. Empty only if the column is unreadable (search still works).
     pub vector: Vec<f32>,
+    /// The row's `embed_text` minus the term itself — the definition/synonym/
+    /// scope-note text that reached the embedding. Empty when the row was
+    /// embedded from the bare label.
+    pub context: String,
+}
+
+/// The candidate's context line: the part of the row's embedding text that is
+/// not the term. `embed_text` is composed as `term` followed by `". "`-joined
+/// enrichment/column parts (see `sync::compose_embed_text`), so the prefix
+/// strip recovers exactly that tail; a row embedded from the bare label (or an
+/// unreadable column) yields an empty context.
+fn candidate_context(term: &str, embed_text: &str) -> String {
+    embed_text
+        .strip_prefix(term)
+        .map(|rest| rest.strip_prefix(". ").unwrap_or(rest).trim().to_string())
+        .unwrap_or_default()
 }
 
 /// Nearest-neighbour search against one source's table. Returns the empty
@@ -196,11 +214,13 @@ pub async fn search_similar(
     let batches: Vec<RecordBatch> = table
         .query()
         // `term` feeds the prompt path; `vector` rides along so the
-        // near-duplicate gate can compare picked terms directly (see
-        // CandidateTerm). `columns_json` remains stored for `list_vocab_terms`.
+        // near-duplicate gate can compare picked terms directly, and
+        // `embed_text` yields the candidate's context line (see
+        // CandidateTerm). `columns_json` remains stored for `search_vocab_terms`.
         .select(lancedb::query::Select::Columns(vec![
             "term".into(),
             "vector".into(),
+            "embed_text".into(),
         ]))
         .limit(k)
         .nearest_to(vector)
@@ -223,6 +243,9 @@ pub async fn search_similar(
         let vecs = batch
             .column_by_name("vector")
             .and_then(|c| c.as_any().downcast_ref::<FixedSizeListArray>());
+        let texts = batch
+            .column_by_name("embed_text")
+            .and_then(|c| c.as_any().downcast_ref::<StringArray>());
         let Some(terms) = terms else {
             continue;
         };
@@ -239,10 +262,14 @@ pub async fn search_similar(
                     (0..dim).map(|j| values.value(i * dim + j)).collect()
                 })
                 .unwrap_or_default();
+            let context = texts
+                .map(|t| candidate_context(terms.value(i), t.value(i)))
+                .unwrap_or_default();
             out.push(CandidateTerm {
                 term: terms.value(i).to_string(),
                 score,
                 vector,
+                context,
             });
         }
     }
@@ -255,7 +282,7 @@ pub async fn drop_table_best_effort(source_id: &str) {
     let _ = flush_source(source_id.to_string()).await;
 }
 
-/// One row of `list_vocab_terms`: the term plus its other detected columns
+/// One row of `search_vocab_terms`: the term plus its other detected columns
 /// (as a JSON object string), so the frontend can resolve a source's
 /// configured label/badge columns for the manual picker's "[label] [badge]"
 /// display without a second round-trip.
@@ -266,15 +293,12 @@ pub struct VocabTermRow {
     pub columns_json: String,
 }
 
-/// Full listing of every term in one source's table, for the manual
-/// vocab-picker dropdown (see `ResultRow.tsx`/`vterms`) — unlike
-/// `search_similar`, this is a plain scan with no vector/ranking, and returns
-/// every row rather than a top-k shortlist. Empty vec (not an error) when the
-/// source has never been synced, matching `search_similar`'s convention.
-/// Exposed through the `list_vocab_terms` command.
-pub(crate) async fn list_terms(source_id: String) -> Result<Vec<VocabTermRow>, String> {
+/// Scan one source's table down to term + columns rows, in stored (file)
+/// order. Empty vec (not an error) when the source has never been synced,
+/// matching `search_similar`'s convention.
+async fn scan_term_rows(source_id: &str) -> Result<Vec<VocabTermRow>, String> {
     let db = connect_db().await?;
-    let name = table_name(&source_id);
+    let name = table_name(source_id);
     let Some(table) = open_table_if_exists(&db, &name).await? else {
         return Ok(Vec::new());
     };
@@ -311,12 +335,42 @@ pub(crate) async fn list_terms(source_id: String) -> Result<Vec<VocabTermRow>, S
     Ok(out)
 }
 
+/// Pure core of `search_terms`: a case-insensitive substring match on the
+/// term, earliest stored rows first, capped at `limit` so a whole vocabulary
+/// never ships into the renderer. An empty (or whitespace-only) query
+/// degenerates to "the earliest `limit` rows" — the picker's initial window.
+fn filter_terms(rows: Vec<VocabTermRow>, query: &str, limit: u32) -> Vec<VocabTermRow> {
+    let needle = query.trim().to_lowercase();
+    let cap = limit as usize;
+    if needle.is_empty() {
+        return rows.into_iter().take(cap).collect();
+    }
+    rows.into_iter()
+        .filter(|r| r.term.to_lowercase().contains(&needle))
+        .take(cap)
+        .collect()
+}
+
+/// Bounded substring search over one source's terms, for the manual
+/// vocab-picker dropdown (see `ResultRow.tsx`) — unlike `search_similar`,
+/// no vector/ranking. The scan cost matches the old full listing (a whole
+/// column read per call); sources far beyond a few hundred thousand rows
+/// would want the filter pushed into Lance instead.
+pub(crate) async fn search_terms(
+    source_id: String,
+    query: String,
+    limit: u32,
+) -> Result<Vec<VocabTermRow>, String> {
+    let rows = scan_term_rows(&source_id).await?;
+    Ok(filter_terms(rows, &query, limit))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     use arrow_array::types::Float32Type;
-    use arrow_array::{FixedSizeListArray, RecordBatchIterator};
+    use arrow_array::FixedSizeListArray;
     use std::path::PathBuf;
 
     /// One row shaped like a real embedding row, via the production schema.
@@ -352,18 +406,62 @@ mod tests {
         dir
     }
 
+    #[test]
+    fn candidate_context_strips_the_term_prefix() {
+        // Composed embed_text (term + ". "-joined parts) yields the tail.
+        assert_eq!(
+            candidate_context("bowl", "bowl. A round vessel. basin; dish"),
+            "A round vessel. basin; dish"
+        );
+        // Bare-label rows embed the term alone.
+        assert_eq!(candidate_context("bowl", "bowl"), "");
+        // Terms containing separators survive (the prefix strip is exact).
+        assert_eq!(
+            candidate_context("St. Louis", "St. Louis. a place"),
+            "a place"
+        );
+        // A term the embed_text doesn't start with yields no context — never
+        // a wrong tail.
+        assert_eq!(candidate_context("bowl", "vessel. a container"), "");
+    }
+
+    #[test]
+    fn filter_terms_matches_case_insensitively_and_caps() {
+        let rows = || {
+            let row = |t: &str| VocabTermRow {
+                term: t.to_string(),
+                columns_json: "{}".to_string(),
+            };
+            vec![row("Oak"), row("oak fern"), row("Bronze"), row("Oakland")]
+        };
+        let terms = |out: Vec<VocabTermRow>| out.into_iter().map(|r| r.term).collect::<Vec<_>>();
+
+        // The match ignores case and keeps stored order.
+        assert_eq!(
+            terms(filter_terms(rows(), "OAK", 200)),
+            vec!["Oak", "oak fern", "Oakland"]
+        );
+        // The cap bounds the response even when more rows match.
+        assert_eq!(
+            terms(filter_terms(rows(), "oak", 2)),
+            vec!["Oak", "oak fern"]
+        );
+        // A whitespace-only query is the picker's initial window: earliest rows, uncapped by matches.
+        assert_eq!(
+            terms(filter_terms(rows(), "   ", 2)),
+            vec!["Oak", "oak fern"]
+        );
+    }
+
     #[tokio::test]
     async fn renames_legacy_table_and_keeps_rows() {
         let dir = scratch_db_dir("rename");
         let batch = demo_batch();
         let db = connect(dir.to_str().unwrap()).execute().await.unwrap();
-        db.create_table(
-            "vocab_demo",
-            RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
-        )
-        .execute()
-        .await
-        .unwrap();
+        db.create_table("vocab_demo", vec![batch.clone()])
+            .execute()
+            .await
+            .unwrap();
         drop(db);
 
         migrate_legacy_table_names(&dir).unwrap();

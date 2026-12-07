@@ -1,14 +1,14 @@
 //! Prompt construction for the LLM calls: the unified artefact-analysis
 //! prompt (persona preamble, per-column guidance, XML field enumeration,
-//! `<artefact_file>` record), the partition judge's prompt (per-field distinct
-//! components, quota-free), and the validation prompt (per-component candidate
-//! groups + the fixed `<validated>` reply contract), plus the record→XML
-//! rendering and escaping helpers they build on.
+//! `<artefact_file>` record), the partition judge's prompt (caller-supplied
+//! preamble, per-field distinct components, quota-free), and the validation
+//! prompt (per-component candidate groups + the fixed `<validated>` reply
+//! contract), plus the record→XML rendering and escaping helpers they build on.
 
 use serde_json::Value;
 use std::collections::HashMap;
 
-use super::types::{ArtefactColumnSpec, ComponentNet, FieldSpec};
+use super::types::{ArtefactColumnSpec, ComponentNet, FieldSpec, NetCandidate};
 
 /// Collect every (column, value) pair from the record as strings. The record
 /// is config-strict by the time it arrives: the frontend wrapper (`lib/ai.ts`
@@ -91,7 +91,7 @@ fn sanitize_xml_tag(col: &str, used: &mut HashMap<String, ()>) -> String {
 }
 
 /// Escape text for inclusion as XML element content (`&`, `<`, `>`).
-fn xml_escape_text(s: &str) -> String {
+pub(crate) fn xml_escape_text(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -113,33 +113,45 @@ fn xml_escape_attr(s: &str) -> String {
 /// guidance (see `build_unified_prompt`). The extraction is the retrieval
 /// text, so enumerating every distinct component (e.g. several materials) is
 /// what lets per-component retrieval surface a candidate for each. This is
-/// also the fallback partitioning wording: when the judge is unavailable
-/// (validation off / partition failure), the extraction text itself is split
-/// on these semicolons.
-const COMPONENT_ENUMERATION_CLAUSE: &str = "List every distinct component that applies, separated by semicolons — components differ in kind (a different material, part, colour, or aspect), never in specificity alone; several may apply.";
+/// also the fallback partitioning wording: when the judge fails (or a field
+/// never reaches it), the extraction text itself is split on these
+/// semicolons.
+const COMPONENT_ENUMERATION_CLAUSE: &str = "List every distinct component that applies, separated by semicolons — components differ in kind, never in specificity alone; several may apply.";
+
+/// Fallback guidance for the internal `<image_description>` tag: used when the
+/// image column's prompt instruction is empty. The image column's prompt is
+/// the user-editable wording (seeded by `_DEF_IMAGE_COLUMN_PROMPT` on the
+/// frontend); this constant owns the fallback so the tag always carries
+/// guidance. Kept in sync by convention — one sentence, no worked example.
+pub(crate) const IMAGE_DESCRIPTION_FALLBACK: &str =
+    "a rich, evidence-based description of the artefact";
 
 /// Compose the unified artefact-analysis prompt. Structure (joined by blank lines):
-///   1. The user-editable persona + output-format preamble (the merged "System
-///      Prompt" from ArtefactFileTab). This text *already* instructs the model
-///      to read `<artefact_file>` and reply in XML.
+///   1. The user-editable persona preamble (the merged "System Prompt" from
+///      ArtefactFileTab — persona and judgement guidance only; the reply
+///      contract lives solely in section 3 so an edit here cannot break
+///      response parsing).
 ///   2. Per-column guidance block (only non-empty prompts).
-///   3. The Rust-appended field enumeration, led by one `<image_description>`
-///      block then one `<extraction field="…">` per vocab field and one
-///      `<open_field field="…">` per open field, with each field's non-empty
-///      `prompt` injected inline. This cannot live in the editable text because
-///      it depends on the user's live field config. The leading
-///      `<image_description>` line is repeated here (it also appears in the
-///      preamble's format template) because models treat this concrete, ordered
-///      list as the authoritative per-call spec and otherwise drop the tag —
-///      see `parse_unified_response`'s `<image_description> missing` warning.
+///   3. The Rust-owned reply contract and field enumeration: the fixed
+///      instruction line, one `<image_description>` block (guided by the
+///      image column's prompt instruction, falling back to
+///      [`IMAGE_DESCRIPTION_FALLBACK`]), then one `<extraction field="…">` per
+///      vocab field and one `<open_field field="…">` per open field, with each
+///      field's non-empty `prompt` injected inline. This cannot live in the
+///      editable text because it depends on the user's live field config; and
+///      it is the contract's single canonical home — models treat this
+///      concrete, ordered list as the authoritative per-call spec (see
+///      `parse_unified_response`'s `<image_description> missing` warning).
 ///   4. The `<artefact_file>` record block.
-///   5. A no-image note when applicable.
+///
+/// The image is a mandatory input (a row without one hard-fails before this
+/// prompt is built), so there is no image-less variant of the contract.
 pub(crate) fn build_unified_prompt(
     persona_preamble: &str,
+    image_prompt: &str,
     columns: &[ArtefactColumnSpec],
     fields: &[FieldSpec],
     record: &Value,
-    has_image: bool,
 ) -> String {
     let mut sections = Vec::new();
     let preamble = persona_preamble.trim();
@@ -160,14 +172,21 @@ pub(crate) fn build_unified_prompt(
             lines.join("\n")
         ));
     }
-    // Rust-appended field enumeration (matches the preamble's XML schema).
-    // Lead with `<image_description>` so the model includes it; it is the only
-    // tag the preamble lists that the per-field loop below would otherwise omit,
-    // and models follow this concrete list over the preamble's template.
-    let mut enum_lines = vec![
-        "<image_description> a rich, evidence-based description of the artefact </image_description>"
-            .to_string(),
-    ];
+    // Rust-owned reply contract + field enumeration. Lead with
+    // `<image_description>` — models follow this concrete, ordered list as the
+    // authoritative spec and otherwise drop the tag (the parse warns when it
+    // goes missing).
+    let image_guidance = {
+        let p = image_prompt.trim();
+        if p.is_empty() {
+            IMAGE_DESCRIPTION_FALLBACK
+        } else {
+            p
+        }
+    };
+    let mut enum_lines = vec![format!(
+        "<image_description>({image_guidance})</image_description>"
+    )];
     for f in fields {
         let prompt = f.prompt.trim();
         let mut content = prompt.to_string();
@@ -197,15 +216,10 @@ pub(crate) fn build_unified_prompt(
         }
     }
     sections.push(format!(
-        "Reply with one <image_description> block, then one block per field, in this order, using the field names exactly:\n{}",
+        "Reply with one <image_description> block, then one block per field, in this order, using the field names exactly. Do not add prose, explanations, or code fences:\n{}",
         enum_lines.join("\n")
     ));
     sections.push(record_xml(record));
-    if !has_image {
-        sections.push(
-            "No image is attached for this artefact — base your description on the metadata above and note that it is lower-confidence as a result.".to_string(),
-        );
-    }
     sections.join("\n\n")
 }
 
@@ -218,19 +232,47 @@ fn selection_line(field: &FieldSpec) -> String {
     if field.max_components == 1 {
         "single — pick only the top one term".to_string()
     } else {
-        "multiple — pick at most one term per component group: the top match for each distinct component. If two groups describe the same aspect of the artefact (e.g. two greys of one background), pick for one and skip the other; a group with no fitting candidate is simply skipped".to_string()
+        "multiple — pick at most one term per component group: the top match for each distinct component. If two groups describe the same aspect of the artefact, pick for one and skip the other; a group with no fitting candidate is simply skipped".to_string()
     }
+}
+
+/// Longest candidate context (`NetCandidate.context` — the term's
+/// definition/synonym/scope-note text) rendered into the validation prompt.
+/// Truncated so a wide net fed by verbose sources cannot blow the batched
+/// judge call's token budget; the judge needs gist, not full scope notes.
+const MAX_CANDIDATE_CONTEXT: usize = 160;
+
+/// One candidate line: `- term` plus, when the row carries context, the
+/// truncated context after a colon — the judge adjudicates ambiguous terms on
+/// meaning, not the label string alone.
+fn candidate_line(c: &NetCandidate) -> String {
+    let mut line = format!("- {}", c.term);
+    let ctx = c.context.trim();
+    if !ctx.is_empty() {
+        let truncated: String = if ctx.chars().count() > MAX_CANDIDATE_CONTEXT {
+            let cut = ctx
+                .char_indices()
+                .nth(MAX_CANDIDATE_CONTEXT)
+                .map(|(i, _)| i)
+                .unwrap_or(ctx.len());
+            format!("{}…", &ctx[..cut])
+        } else {
+            ctx.to_string()
+        };
+        line.push_str(&format!(": {truncated}"));
+    }
+    line
 }
 
 /// Compose the validation prompt. For each vocab field: the field's extracted
 /// text (from artefact analysis), an optional per-field `prompt` (user
 /// preferences), its selection rule, and its per-component candidate groups —
-/// each group is one distinct component with its own shortlisted candidate
-/// **terms only** (no cosine, no thesaurus, no vectors, to avoid biasing the
-/// model toward internal scores). A single-component field renders today's
-/// flat candidate block; multi-component fields render one labelled block per
-/// component. Ends with the fixed XML reply contract. Pure; built once per
-/// catalogue call.
+/// each group is one distinct component with its own candidate net, rendered
+/// as terms with their optional context lines (no cosine, no vectors, to
+/// avoid biasing the model toward internal scores). A single-component field
+/// renders today's flat candidate block; multi-component fields render one
+/// labelled block per component. Ends with the fixed XML reply contract.
+/// Pure; built once per catalogue call.
 pub(crate) fn build_validation_prompt(
     shortlists: &[(usize, &FieldSpec, &str, &[ComponentNet])],
 ) -> String {
@@ -246,11 +288,7 @@ pub(crate) fn build_validation_prompt(
             if g.candidates.is_empty() {
                 format!("\ncomponent \"{}\" candidates: (none)", g.extraction)
             } else {
-                let terms: Vec<String> = g
-                    .candidates
-                    .iter()
-                    .map(|c| format!("- {}", c.term))
-                    .collect();
+                let terms: Vec<String> = g.candidates.iter().map(candidate_line).collect();
                 format!(
                     "\ncomponent \"{}\" candidates:\n{}",
                     g.extraction,
@@ -266,11 +304,7 @@ pub(crate) fn build_validation_prompt(
             // Single-component field: today's flat rendering (no group label).
             match groups.first() {
                 Some(g) if !g.candidates.is_empty() => {
-                    let terms: Vec<String> = g
-                        .candidates
-                        .iter()
-                        .map(|c| format!("- {}", c.term))
-                        .collect();
+                    let terms: Vec<String> = g.candidates.iter().map(candidate_line).collect();
                     block.push_str(&format!("\ncandidates:\n{}", terms.join("\n")));
                 }
                 _ => block.push_str("\ncandidates: (none)"),
@@ -278,58 +312,45 @@ pub(crate) fn build_validation_prompt(
         }
         sections.push(block);
     }
-    let contract = "Pick terms VERBATIM from each field's candidate list — do not invent, reword, or merge terms. Pick at most one term per component group, honoring each field's selection line (single fields get exactly one pick, the top one). Skipping a group is correct when nothing in it fits, or when another group of the same field already covers that kind — different terms can still be one kind (oak and olive are both woods; crimson is a red): pick for the group that fits best and skip the rest — fewer picks than groups is correct, never pad. If none of a field's candidates fit the artefact, emit an empty <validated> block for it.\n\nReply ONLY with, one block per field in the order above:\n<validated field=\"{Field Name}\"><pick term=\"{verbatim candidate term}\" /></validated>";
+    let contract = "Pick terms VERBATIM from each field's candidate list — do not invent, reword, or merge terms. Pick at most one term per component group, honoring each field's selection line (single fields get exactly one pick, the top one). Skipping a group is correct when nothing in it fits, or when another group of the same field already covers that kind — different terms can still be one kind: pick for the group that fits best and skip the rest — fewer picks than groups is correct, never pad. If none of a field's candidates fit the artefact, emit an empty <validated> block for it.\n\nReply ONLY with, one block per field in the order above:\n<validated field=\"{Field Name}\"><pick term=\"{verbatim candidate term}\" /></validated>";
     sections.push(contract.to_string());
     sections.join("\n\n")
 }
 
-/// Per-field definition of what "one distinct component" means, so the judge
-/// cannot split a field by *part*. Observed live: an all-wood artefact came
-/// back as oak/olive/rosewood/pear because each part became a component and
-/// each part's net retrieved a different wood variety. Matched by
-/// case-insensitive substring over the seed field names (checked in this
-/// order, so compound names resolve to their first match); user-created
-/// fields fall back to the generic clause.
-fn partition_field_clause(field_name: &str) -> &'static str {
-    let lower = field_name.to_ascii_lowercase();
-    if lower.contains("material") {
-        "a component is a distinct substance the artefact is made of — parts are not materials, and varieties of one substance are one component (oak, olive and rosewood are all wood): an artefact built entirely of wood has exactly one material component"
-    } else if lower.contains("colour") || lower.contains("color") {
-        "a component is a distinct colour family visible on the artefact (red and crimson are one; two greys of one background are one)"
-    } else if lower.contains("shape") {
-        "a component is a distinct overall form or silhouette (rectangular and rectangular cuboid are one)"
-    } else if lower.contains("technique") {
-        "a component is a distinct making process used on the artefact"
-    } else if lower.contains("place") {
-        "a component is a distinct place the artefact originates from; name none when there is no evidence"
-    } else if lower.contains("type") || lower.contains("work") {
-        "a component is a distinct object kind the artefact is (a multi-part installation is one work type)"
-    } else {
-        "a component is one genuinely distinct kind of thing for this field — never a variety of the same kind"
-    }
-}
-
-/// Compose the partition judge's prompt: one focused vision call naming the
+/// Compose the partition judge's prompt: one focused AI call naming the
 /// distinct components of the artefact for every multi-component vocab field.
+/// The preamble is caller-supplied (the user-editable "Component Partition
+/// Prompt" setting, seeded from `src/app/defaults.ts` — TS owns the default
+/// text); an empty preamble omits the section, mirroring `build_unified_prompt`.
 /// Deliberately quota-free — the builder does not receive `maxComponents`; the
 /// caller caps the parsed components in Rust, so the model can never pad to a
-/// number it was never shown. The artefact record is included because a human
-/// cataloguer reads the row's metadata before deciding what is distinct.
-pub(crate) fn build_partition_prompt(fields: &[FieldSpec], record: &Value) -> String {
+/// number it was never shown. The per-field counting definition is the field's
+/// own `prompt` text (seeded defaults, user-editable — no runtime name
+/// matching in Rust); it is omitted when empty. The artefact record is
+/// included because a human cataloguer reads the row's metadata before
+/// deciding what is distinct.
+pub(crate) fn build_partition_prompt(
+    preamble: &str,
+    fields: &[FieldSpec],
+    record: &Value,
+) -> String {
     let mut sections = Vec::new();
-    sections.push(
-        "You are a museum cataloguing assistant. Look at the artefact image and its metadata record, then name the distinct components the artefact has for each field listed below. A component is one genuinely distinct kind of thing — never a variety of the same kind (red and crimson are one colour; rectangular and rectangular cuboid are one shape). List the most salient component first, and name as many as are really there — often there is only one. Use short descriptive phrases (e.g. \"jute body\", \"synthetic lining\")."
-            .to_string(),
-    );
+    let preamble = preamble.trim();
+    if !preamble.is_empty() {
+        sections.push(preamble.to_string());
+    }
     let lines: Vec<String> = fields
         .iter()
         .map(|f| {
-            let mut line = format!("- {} — {}.", f.name, partition_field_clause(&f.name));
             let prompt = f.prompt.trim();
-            if !prompt.is_empty() {
-                line.push_str(&format!(" (guidance: {prompt})"));
+            if prompt.is_empty() {
+                format!("- {}.", f.name)
+            } else {
+                // One terminal period only: a prompt that already ends in one
+                // must not render with "..".
+                let sep = if prompt.ends_with('.') { "" } else { "." };
+                format!("- {} — {}{sep}", f.name, prompt)
             }
-            line
         })
         .collect();
     sections.push(format!(
@@ -351,13 +372,14 @@ mod tests {
     use crate::ai::types::{ComponentNet, FieldSpec, NetCandidate};
     use serde_json::json;
 
-    /// Test candidate: term + score, empty vector (the gate needs vectors;
-    /// prompt rendering must not).
+    /// Test candidate: term + score, empty vector and context (the gate needs
+    /// vectors; prompt rendering must not).
     fn cand(term: &str, score: f32) -> NetCandidate {
         NetCandidate {
             term: term.to_string(),
             score,
             vector: Vec::new(),
+            context: String::new(),
         }
     }
 
@@ -371,10 +393,10 @@ mod tests {
         let fields = vec![vocab_field("Material")];
         let prompt = build_unified_prompt(
             "You are a museum cataloguer.",
+            "",
             &columns,
             &fields,
             &record,
-            true,
         );
         // The guided column's prompt line is present.
         assert!(prompt.contains("- Material: Use to confirm the primary material."));
@@ -384,15 +406,40 @@ mod tests {
         assert!(prompt.contains("<artefact_file>"));
         assert!(prompt.contains("<Material>Iron</Material>"));
         assert!(prompt.contains("You are a museum cataloguer."));
-        // Has an image, so the no-image framing note must NOT appear.
-        assert!(!prompt.contains("No image is attached"));
     }
 
     #[test]
-    fn unified_prompt_adds_no_image_note_when_image_absent() {
-        let prompt = build_unified_prompt("instr", &[], &[], &json!({}), false);
-        assert!(prompt.contains("No image is attached"));
-        assert!(prompt.contains("lower-confidence"));
+    fn unified_prompt_hint_falls_back_to_default_when_image_prompt_empty() {
+        // An empty image prompt (the user cleared it) falls back to the
+        // built-in wording; a provided prompt is used verbatim.
+        let fallback = build_unified_prompt("", "  ", &[], &[], &json!({}));
+        assert!(fallback.contains(
+            "<image_description>(a rich, evidence-based description of the artefact)</image_description>"
+        ));
+        let custom = build_unified_prompt(
+            "",
+            "describe the vessel's form and glaze",
+            &[],
+            &[],
+            &json!({}),
+        );
+        assert!(custom.contains(
+            "<image_description>(describe the vessel's form and glaze)</image_description>"
+        ));
+        assert!(!custom.contains("evidence-based description"));
+    }
+
+    #[test]
+    fn unified_prompt_carries_the_reply_contract_exactly_once() {
+        // The reply contract is Rust-owned and single: the no-prose constraint
+        // and the ordered-block instruction must appear, and nothing else in
+        // the prompt repeats them (the persona is persona-only now).
+        let prompt = build_unified_prompt("", "", &[], &[vocab_field("Material")], &json!({}));
+        assert!(prompt.contains("Do not add prose, explanations, or code fences:"));
+        assert!(prompt.contains("then one block per field, in this order"));
+        assert_eq!(prompt.matches("Do not add prose").count(), 1);
+        // Guidance renders parenthetically inside the tag template.
+        assert!(prompt.contains("<image_description>("));
     }
 
     #[test]
@@ -404,10 +451,12 @@ mod tests {
                 prompt: "Translate into CE date format.".to_string(),
                 vocab_source_ids: Vec::new(),
                 max_components: 1,
+                net_count: None,
+                shortlist_count: None,
             },
             vocab_field("Material"),
         ];
-        let prompt = build_unified_prompt("", &[], &fields, &json!({}), true);
+        let prompt = build_unified_prompt("", "", &[], &fields, &json!({}));
         // Vocab fields emit <extraction>, open fields emit <open_field>.
         assert!(prompt.contains("<extraction field=\"Material\">"));
         assert!(prompt.contains("<open_field field=\"Date/Period\">"));
@@ -421,7 +470,7 @@ mod tests {
         // must lead with <image_description>, otherwise the tag is dropped from
         // every response. It must appear before the first per-field tag.
         let fields = vec![vocab_field("Material"), open_field("Date/Period")];
-        let prompt = build_unified_prompt("", &[], &fields, &json!({}), true);
+        let prompt = build_unified_prompt("", "", &[], &fields, &json!({}));
         let desc = prompt
             .find("<image_description>")
             .expect("enumeration must include <image_description>");
@@ -441,7 +490,7 @@ mod tests {
             open_field("Description"),
             vocab_field("Shape"),
         ];
-        let prompt = build_unified_prompt("", &[], &fields, &json!({}), true);
+        let prompt = build_unified_prompt("", "", &[], &fields, &json!({}));
         let mat = prompt.find("<extraction field=\"Material\">").unwrap();
         let desc = prompt.find("<open_field field=\"Description\">").unwrap();
         let shape = prompt.find("<extraction field=\"Shape\">").unwrap();
@@ -465,7 +514,7 @@ mod tests {
         // the `field="…"` attribute and inject a spurious tag into the
         // enumeration (prompt-structure corruption).
         let fields = vec![vocab_field(r#"Material"/>evil"#)];
-        let prompt = build_unified_prompt("", &[], &fields, &json!({}), true);
+        let prompt = build_unified_prompt("", "", &[], &fields, &json!({}));
         // The `"` in the name is escaped to &quot; inside the attribute.
         assert!(
             prompt.contains(r#"<extraction field="Material&quot;/&gt;evil">"#),
@@ -489,7 +538,7 @@ mod tests {
     fn open_field_name_with_double_quote_cannot_break_out_of_attribute() {
         // Same guard for the <open_field> path.
         let fields = vec![open_field(r#"Date"/>x"#)];
-        let prompt = build_unified_prompt("", &[], &fields, &json!({}), true);
+        let prompt = build_unified_prompt("", "", &[], &fields, &json!({}));
         assert!(prompt.contains(r#"<open_field field="Date&quot;/&gt;x">"#));
         assert!(!prompt.contains(r#"Date"/>"#));
         assert_eq!(prompt.matches("<open_field ").count(), 1);
@@ -548,16 +597,42 @@ mod tests {
         // Terms present.
         assert!(prompt.contains("- bronze"));
         assert!(prompt.contains("- iron"));
-        // Scores, vectors, and thesaurus badges are NOT present (pure terms only).
+        // Scores and vectors are NOT present (grounded similarity stays out of
+        // the prompt), and bare-label candidates render without a context
+        // colon.
         assert!(!prompt.contains("0.9"));
-        assert!(!prompt.contains("[NHB]"));
+        assert!(!prompt.contains("- bronze:"));
         // The fixed XML reply contract is present.
         assert!(prompt.contains("<validated field="));
         assert!(prompt.contains("VERBATIM"));
-        // The same-kind cross-group skip rule names the failure it prevents.
-        assert!(prompt.contains("oak and olive are both woods"));
+        // The same-kind cross-group skip rule names the failure it prevents —
+        // with no worked-example pairs (the model over-reads them as exclusions).
+        assert!(prompt.contains("different terms can still be one kind"));
+        assert!(!prompt.contains("oak and olive"));
         // Single-component fields keep the flat candidate rendering.
         assert!(!prompt.contains("component \""));
+    }
+
+    #[test]
+    fn build_validation_prompt_renders_candidate_context_truncated() {
+        let fields = [vocab_field("Material")];
+        let mut long = cand("batik", 0.8);
+        long.context = "x".repeat(300);
+        let mut short = cand("cotton", 0.7);
+        short.context = "a soft fibre".to_string();
+        let groups = vec![ComponentNet {
+            extraction: "textile".to_string(),
+            candidates: vec![long, short],
+        }];
+        let refs: Vec<(usize, &FieldSpec, &str, &[ComponentNet])> =
+            vec![(0, &fields[0], "textile", &groups)];
+        let prompt = build_validation_prompt(&refs);
+        // Context rides the term line after a colon.
+        assert!(prompt.contains("- cotton: a soft fibre"));
+        // Over-long context is truncated to MAX_CANDIDATE_CONTEXT chars + "…".
+        let expected = format!("- batik: {}…", "x".repeat(160));
+        assert!(prompt.contains(&expected));
+        assert!(!prompt.contains(&"x".repeat(161)));
     }
 
     #[test]
@@ -568,6 +643,8 @@ mod tests {
             prompt: "Prefer the broadest applicable type.".to_string(),
             vocab_source_ids: Vec::new(),
             max_components: 1,
+            net_count: None,
+            shortlist_count: None,
         }];
         let groups = vec![ComponentNet {
             extraction: "a vessel".to_string(),
@@ -583,10 +660,10 @@ mod tests {
     fn unified_prompt_multi_component_vocab_field_enumerates_components() {
         let mut multi = vocab_field("Material");
         multi.max_components = 3;
-        let prompt = build_unified_prompt("", &[], &[multi], &json!({}), true);
+        let prompt = build_unified_prompt("", "", &[], &[multi], &json!({}));
         assert!(prompt.contains("List every distinct component that applies"));
         // Single-component fields stay untouched.
-        let single = build_unified_prompt("", &[], &[vocab_field("Shape")], &json!({}), true);
+        let single = build_unified_prompt("", "", &[], &[vocab_field("Shape")], &json!({}));
         assert!(!single.contains("List every distinct component"));
     }
 
@@ -595,9 +672,9 @@ mod tests {
         let mut f = vocab_field("Material");
         f.max_components = 0;
         f.prompt = "Focus on metals.".to_string();
-        let prompt = build_unified_prompt("", &[], &[f], &json!({}), true);
+        let prompt = build_unified_prompt("", "", &[], &[f], &json!({}));
         assert!(prompt.contains(
-            "(Focus on metals. List every distinct component that applies, separated by semicolons — components differ in kind (a different material, part, colour, or aspect), never in specificity alone; several may apply.)"
+            "(Focus on metals. List every distinct component that applies, separated by semicolons — components differ in kind, never in specificity alone; several may apply.)"
         ));
     }
 
@@ -638,39 +715,42 @@ mod tests {
     }
 
     #[test]
-    fn partition_prompt_lists_fields_guidance_record_and_contract() {
+    fn partition_prompt_uses_field_prompt_as_definition_and_contract() {
         let mut colour = vocab_field("Colour");
-        colour.prompt = "Record at their basic level.".to_string();
+        colour.prompt = "a component is a distinct colour family visible on the artefact; shades of one hue are one component. Record at their basic level.".to_string();
         let shape = vocab_field("Shape");
-        let prompt = build_partition_prompt(&[colour, shape], &json!({"Object Name": "Bowl"}));
-        // Per-field component definitions pin what "distinct" means per field…
+        // The preamble is caller-supplied (the user-editable Partition Prompt
+        // setting); this one carries the kind-vs-variety rule the seeded
+        // default states, so pass-through of the rule is asserted too.
+        let preamble = "You are a museum cataloguing assistant. A component is one genuinely distinct kind of thing — never a variety of the same kind.";
+        let prompt =
+            build_partition_prompt(preamble, &[colour, shape], &json!({"Object Name": "Bowl"}));
+        // The preamble opens the prompt, verbatim.
+        assert!(prompt.starts_with(preamble));
+        // The field's own prompt text is the definition — rendered verbatim,
+        // with exactly one terminal period even when the prompt ends in one.
         assert!(prompt.contains(
-            "- Colour — a component is a distinct colour family visible on the artefact (red and crimson are one; two greys of one background are one). (guidance: Record at their basic level.)"
+            "- Colour — a component is a distinct colour family visible on the artefact; shades of one hue are one component. Record at their basic level."
         ));
-        assert!(prompt.contains(
-            "- Shape — a component is a distinct overall form or silhouette (rectangular and rectangular cuboid are one)."
-        ));
+        assert!(!prompt.contains(".."));
+        // Empty prompt → bare name line, no definition.
+        assert!(prompt.contains("- Shape."));
+        assert!(!prompt.contains("- Shape —"));
         // The artefact record reaches the judge (a cataloguer reads the row first).
         assert!(prompt.contains("<artefact_file>"));
         assert!(prompt.contains(">Bowl<"));
-        // …and the material clause forbids part-splitting and variety-splitting.
-        let material = vocab_field("Material");
-        let prompt = build_partition_prompt(&[material], &json!({}));
-        assert!(prompt.contains("parts are not materials"));
-        assert!(prompt.contains("exactly one material component"));
-        // The reply contract and the kind-vs-specificity rule are present.
+        // The reply contract is present.
         assert!(prompt.contains("<components field="));
-        assert!(prompt.contains("never a variety of the same kind"));
         // Quota-free: the builder takes no cap, so no cap language can appear.
         assert!(!prompt.contains("at most 3"));
     }
 
     #[test]
-    fn partition_prompt_falls_back_to_generic_clause_for_unknown_fields() {
-        let custom = vocab_field("Curatorial category");
-        let prompt = build_partition_prompt(&[custom], &json!({}));
-        assert!(prompt.contains(
-            "- Curatorial category — a component is one genuinely distinct kind of thing for this field — never a variety of the same kind."
-        ));
+    fn partition_prompt_omits_empty_preamble_section() {
+        let prompt = build_partition_prompt("  ", &[vocab_field("Shape")], &json!({}));
+        assert!(!prompt.contains("You are"));
+        // The field list + reply contract still carry the call.
+        assert!(prompt.contains("- Shape."));
+        assert!(prompt.contains("<components field="));
     }
 }

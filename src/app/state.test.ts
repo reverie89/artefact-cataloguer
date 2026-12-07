@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 
-import { initialState, providerDraftFromSettings, reducer } from "./state";
+import {
+  blankEmbeddingProviderEntry, blankProviderEntry, embeddingProviderDraftEntry, embeddingProviderFromDraft,
+  initialState, parseRequestsPerMinute, providerDraftEntry, providerDraftFromSettings, providerFromDraft, reducer,
+} from "./state";
 import type { CatalogueField, Settings } from "./types";
 
 describe("reducer TOGGLE_FIELD_VALUE (multi-component fields)", () => {
@@ -29,11 +32,9 @@ describe("reducer TOGGLE_FIELD_VALUE (multi-component fields)", () => {
 });
 
 describe("reducer TOGGLE_FIELD_VALUE (single-pick fields)", () => {
-  it("replaces the selection with the picked term and closes the dropdown", () => {
-    const open: typeof initialState = { ...initialState, fieldDropdownOpen: { u1_material: true } };
-    let s = reducer(open, { type: "TOGGLE_FIELD_VALUE", key: "u1_material", value: "clay", source: "vocab", listName: "Materials", similarity: null, multi: false });
+  it("replaces the selection with the picked term", () => {
+    let s = reducer(initialState, { type: "TOGGLE_FIELD_VALUE", key: "u1_material", value: "clay", source: "vocab", listName: "Materials", similarity: null, multi: false });
     expect(s.fieldSelections.u1_material).toEqual({ source: "vocab", value: "clay", values: ["clay"], listName: "Materials", similarity: null });
-    expect(s.fieldDropdownOpen).toEqual({});
 
     // A later pick replaces rather than accumulates; re-picking the same term
     // is an idempotent replace, not a deselect.
@@ -109,11 +110,28 @@ describe("reducer", () => {
     const before = base.fieldDraft?.fields.length ?? base.settings.fields.length;
     const next = reducer(base, {
       type: "PATCH_FIELD_DRAFT",
-      patch: (d) => ({ ...d, fields: [...d.fields, { id: "x", name: "Material", type: "open", layout: "row", prompt: "", vocabSources: [], maxComponents: 1 }] }),
+      patch: (d) => ({ ...d, fields: [...d.fields, { id: "x", name: "Material", type: "open", prompt: "", vocabSources: [], maxComponents: 1, netCount: null, shortlistCount: null }] }),
     });
     expect(next.fieldDraft).not.toBeNull();
     expect(next.fieldDraft!.fields.length).toBe(before + 1);
     expect(next.fieldDraft!.fields[before].name).toBe("Material");
+  });
+
+  it("seeds the partition preamble into the field draft and lets it be patched", () => {
+    const base = reducer(initialState, { type: "INIT", settings: initialState.settings, darkMode: true, zoom: 1, sourceLabelW: 130, imagePaneW: 210 });
+    // The draft is null until the first PATCH self-heals it from settings.
+    expect(base.fieldDraft).toBeNull();
+    const seeded = reducer(base, {
+      type: "PATCH_FIELD_DRAFT",
+      patch: (d) => d, // no-op patch forces the self-heal
+    });
+    // Self-heal carries the partition preamble from settings into the draft.
+    expect(seeded.fieldDraft!.partitionSystemPromptInstruction).toBe(initialState.settings.partitionSystemPromptInstruction);
+    const next = reducer(seeded, {
+      type: "PATCH_FIELD_DRAFT",
+      patch: (d) => ({ ...d, partitionSystemPromptInstruction: "judge framing" }),
+    });
+    expect(next.fieldDraft!.partitionSystemPromptInstruction).toBe("judge framing");
   });
 
   it("appends a column to the draft via PATCH_ARTEFACT_DRAFT", () => {
@@ -121,7 +139,7 @@ describe("reducer", () => {
     const before = base.artefactDraft?.artefactFields.length ?? base.settings.artefactFields.length;
     const next = reducer(base, {
       type: "PATCH_ARTEFACT_DRAFT",
-      patch: (d) => ({ ...d, artefactFields: [...d.artefactFields, { id: "y", name: "Obj. Number", description: "", prompt: "", includeForAI: true, includeInExport: true, useColumnLetter: false, column: "" }] }),
+      patch: (d) => ({ ...d, artefactFields: [...d.artefactFields, { id: "y", name: "Obj. Number", role: "value", description: "", prompt: "", includeForAI: true, includeInExport: true, useColumnLetter: false, column: "" }] }),
     });
     expect(next.artefactDraft).not.toBeNull();
     expect(next.artefactDraft!.artefactFields.length).toBe(before + 1);
@@ -287,8 +305,6 @@ describe("reducer row removal", () => {
         u1_m1: { source: "ai", value: "clay", values: ["clay"], listName: "AI", similarity: 0.8 },
         u2_m1: { source: "ai", value: "stone", values: ["stone"], listName: "AI", similarity: 0.7 },
       },
-      fieldDropdownOpen: { u1_m1: true, u2_m1: true },
-      fieldDropdownSearch: { u1_m1: "cl", u2_m1: "st" },
     };
 
     const next = reducer(populated, { type: "REMOVE_ROWS", uids: ["u1"] });
@@ -299,8 +315,6 @@ describe("reducer row removal", () => {
     expect(next.expandedRows.u1).toBeUndefined();
     expect(next.fieldSelections.u1_m1).toBeUndefined();
     expect(next.fieldSelections.u2_m1).toBeDefined();
-    expect(next.fieldDropdownOpen.u1_m1).toBeUndefined();
-    expect(next.fieldDropdownSearch.u1_m1).toBeUndefined();
   });
 
   it("REMOVE_ROWS no-ops (same state) when no uid matches", () => {
@@ -322,7 +336,7 @@ describe("reducer row removal", () => {
   });
 
   it("SET_ROW_STATUS seeds every returned suggestion — multi-component picks land as one multi selection", () => {
-    const material: CatalogueField = { id: "m1", name: "Material", type: "vocab", layout: "row", prompt: "", vocabSources: [], maxComponents: 3 };
+    const material: CatalogueField = { id: "m1", name: "Material", type: "vocab", prompt: "", vocabSources: [], maxComponents: 3, netCount: null, shortlistCount: null };
     const settings: Settings = { ...initialState.settings, fields: [material] };
     const populated: typeof initialState = {
       ...initialState,
@@ -346,7 +360,7 @@ describe("reducer row removal", () => {
   });
 
   it("SET_ROW_STATUS seeds the single top pick as before when one suggestion returns", () => {
-    const material: CatalogueField = { id: "m1", name: "Material", type: "vocab", layout: "row", prompt: "", vocabSources: [], maxComponents: 1 };
+    const material: CatalogueField = { id: "m1", name: "Material", type: "vocab", prompt: "", vocabSources: [], maxComponents: 1, netCount: null, shortlistCount: null };
     const settings: Settings = { ...initialState.settings, fields: [material] };
     const populated: typeof initialState = {
       ...initialState,
@@ -363,7 +377,7 @@ describe("reducer row removal", () => {
   });
 
   it("SET_ROW_STATUS records only the picked suggestion on a 1-component field — alternates are dropdown choices", () => {
-    const material: CatalogueField = { id: "m1", name: "Material", type: "vocab", layout: "row", prompt: "", vocabSources: [], maxComponents: 1 };
+    const material: CatalogueField = { id: "m1", name: "Material", type: "vocab", prompt: "", vocabSources: [], maxComponents: 1, netCount: null, shortlistCount: null };
     const settings: Settings = { ...initialState.settings, fields: [material] };
     const populated: typeof initialState = {
       ...initialState,
@@ -388,7 +402,7 @@ describe("reducer row removal", () => {
   });
 
   it("SET_ROW_STATUS records only picked suggestions on a multi-component field — alternates never join the selection", () => {
-    const material: CatalogueField = { id: "m1", name: "Material", type: "vocab", layout: "row", prompt: "", vocabSources: [], maxComponents: 3 };
+    const material: CatalogueField = { id: "m1", name: "Material", type: "vocab", prompt: "", vocabSources: [], maxComponents: 3, netCount: null, shortlistCount: null };
     const settings: Settings = { ...initialState.settings, fields: [material] };
     const populated: typeof initialState = {
       ...initialState,
@@ -421,7 +435,7 @@ describe("reducer row removal", () => {
     // Regression: lowering a field's maxComponents and retrying kept showing
     // the earlier run's answers, because the seeding guard skipped any field
     // that already had a selection.
-    const material: CatalogueField = { id: "m1", name: "Material", type: "vocab", layout: "row", prompt: "", vocabSources: [], maxComponents: 1 };
+    const material: CatalogueField = { id: "m1", name: "Material", type: "vocab", prompt: "", vocabSources: [], maxComponents: 1, netCount: null, shortlistCount: null };
     const settings: Settings = { ...initialState.settings, fields: [material] };
     const populated: typeof initialState = {
       ...initialState,
@@ -441,7 +455,7 @@ describe("reducer row removal", () => {
   });
 
   it("SET_ROW_STATUS keeps a user-made selection on a re-run", () => {
-    const material: CatalogueField = { id: "m1", name: "Material", type: "vocab", layout: "row", prompt: "", vocabSources: [], maxComponents: 1 };
+    const material: CatalogueField = { id: "m1", name: "Material", type: "vocab", prompt: "", vocabSources: [], maxComponents: 1, netCount: null, shortlistCount: null };
     const settings: Settings = { ...initialState.settings, fields: [material] };
     const populated: typeof initialState = {
       ...initialState,
@@ -464,7 +478,7 @@ describe("reducer row removal", () => {
     // Regression: an all-unpicked payload (validation matched nothing) was
     // misread as a legacy no-flag payload, recording every alternate as the
     // answer — "3 selected" at any maxComponents setting.
-    const material: CatalogueField = { id: "m1", name: "Material", type: "vocab", layout: "row", prompt: "", vocabSources: [], maxComponents: 1 };
+    const material: CatalogueField = { id: "m1", name: "Material", type: "vocab", prompt: "", vocabSources: [], maxComponents: 1, netCount: null, shortlistCount: null };
     const settings: Settings = { ...initialState.settings, fields: [material] };
     const populated: typeof initialState = {
       ...initialState,
@@ -489,7 +503,7 @@ describe("reducer row removal", () => {
   });
 
   it("SET_ROW_STATUS keeps the legacy record-everything behavior for payloads carrying no picked flags", () => {
-    const material: CatalogueField = { id: "m1", name: "Material", type: "vocab", layout: "row", prompt: "", vocabSources: [], maxComponents: 1 };
+    const material: CatalogueField = { id: "m1", name: "Material", type: "vocab", prompt: "", vocabSources: [], maxComponents: 1, netCount: null, shortlistCount: null };
     const settings: Settings = { ...initialState.settings, fields: [material] };
     const populated: typeof initialState = {
       ...initialState,
@@ -549,7 +563,7 @@ describe("reducer search column scope", () => {
 });
 
 describe("reducer PATCH_SETTINGS search-column reconcile", () => {
-  const field = (id: string, name: string) => ({ id, name, type: "open" as const, layout: "row" as const, prompt: "", vocabSources: [], maxComponents: 1 });
+  const field = (id: string, name: string) => ({ id, name, type: "open" as const, prompt: "", vocabSources: [], maxComponents: 1, netCount: null, shortlistCount: null });
 
   it("auto-adds a newly-appended catalogue field to the search scope (searchable by default)", () => {
     // Per-card saves append columns through PATCH_SETTINGS — the scope must
@@ -569,7 +583,7 @@ describe("reducer PATCH_SETTINGS search-column reconcile", () => {
   it("seeds every loaded column as searchable on INIT", () => {
     const next = reducer(initialState, {
       type: "INIT",
-      settings: { ...initialState.settings, fields: [field("c1", "Material")], artefactFields: [{ id: "a1", name: "Obj. Number", description: "", prompt: "", includeForAI: true, includeInExport: true, useColumnLetter: false, column: "" }] },
+      settings: { ...initialState.settings, fields: [field("c1", "Material")], artefactFields: [{ id: "a1", name: "Obj. Number", role: "image", description: "", prompt: "", includeForAI: true, includeInExport: true, useColumnLetter: false, column: "" }] },
       darkMode: true,
       zoom: 1,
       sourceLabelW: 130,
@@ -608,5 +622,32 @@ describe("reducer SET_ALL_EXPANDED", () => {
   it("collapse-all writes explicit false for every given id", () => {
     const s = reducer(initialState, { type: "SET_ALL_EXPANDED", scope: "expandedRows", ids: ["u1", "u2"], expanded: false });
     expect(s.expandedRows).toEqual({ u1: false, u2: false });
+  });
+});
+
+describe("requests-per-minute cap", () => {
+  it("parses only positive whole numbers", () => {
+    expect(parseRequestsPerMinute("15")).toBe(15);
+    expect(parseRequestsPerMinute(" 20 ")).toBe(20);
+    for (const bad of ["", "0", "-3", "2.5", "abc"]) expect(parseRequestsPerMinute(bad)).toBeUndefined();
+  });
+
+  it("round-trips through the embedding and vision drafts, dropping an empty cap", () => {
+    const emb = { id: "e", name: "E", baseUrl: "u", apiKey: "k", model: "m", requestsPerMinute: 15 };
+    expect(embeddingProviderDraftEntry(emb).requestsPerMinute).toBe("15");
+    expect(embeddingProviderFromDraft(embeddingProviderDraftEntry(emb)).requestsPerMinute).toBe(15);
+    expect(embeddingProviderFromDraft(blankEmbeddingProviderEntry("n")).requestsPerMinute).toBeUndefined();
+    const vis = { id: "p", name: "P", baseUrl: "u", apiKey: "k", model: "m", requestsPerMinute: 20 };
+    expect(providerDraftEntry(vis).requestsPerMinute).toBe("20");
+    expect(providerFromDraft(providerDraftEntry(vis)).requestsPerMinute).toBe(20);
+    expect(providerFromDraft(blankProviderEntry("n")).requestsPerMinute).toBeUndefined();
+  });
+
+  it("a wait annotates the sync progress and the next progress event clears it", () => {
+    const progressed = reducer(initialState, { type: "SET_VOCAB_SYNC_PROGRESS", id: "s", rowsDone: 5, rowsTotal: 9 });
+    const waiting = reducer(progressed, { type: "SET_VOCAB_SYNC_WAIT", id: "s", retryInSecs: 12 });
+    expect(waiting.vocabSyncProgress.s).toMatchObject({ rowsDone: 5, rowsTotal: 9, retryInSecs: 12 });
+    const resumed = reducer(waiting, { type: "SET_VOCAB_SYNC_PROGRESS", id: "s", rowsDone: 6, rowsTotal: 9 });
+    expect(resumed.vocabSyncProgress.s.retryInSecs).toBeUndefined();
   });
 });

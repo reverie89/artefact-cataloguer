@@ -10,7 +10,7 @@ import type { ArtefactField, ArtefactRow } from "../../app/types";
 const noopActions = new Proxy<AppActions>({} as AppActions, { get: () => () => vi.fn() });
 
 const af = (id: string, name: string, extra: Partial<ArtefactField> = {}): ArtefactField => ({
-  id, name, description: "", prompt: "", includeForAI: true, includeInExport: true, useColumnLetter: false, column: "",
+  id, name, role: "value", description: "", prompt: "", includeForAI: true, includeInExport: true, useColumnLetter: false, column: "",
   ...extra,
 });
 
@@ -62,7 +62,7 @@ describe("ResultRow Source Record", () => {
   it("excludes the image-role column and unconfigured sheet columns", () => {
     renderRow(
       { record: { "Accession No": "X.1", Notes: "ivory inlay" } },
-      [af("a", "Accession No"), af("img", "Image"), af("m", "Material")],
+      [af("a", "Accession No"), af("img", "Image", { role: "image" }), af("m", "Material")],
     );
 
     // "Image" appears only as the Image pane's header — never as a record row.
@@ -181,5 +181,45 @@ describe("ResultRow row actions & stripe", () => {
     expect(odd.firstElementChild!.firstElementChild).not.toHaveClass("bg-muted/50");
     const { container: even } = renderRow({ status: "done" }, undefined, noopActions, {}, 2);
     expect(even.firstElementChild!.firstElementChild).toHaveClass("bg-muted/50");
+  });
+});
+
+describe("ResultRow in-flight strip", () => {
+  const progressState = (stage: string, step = 1, total = 5): Partial<AppState> => ({
+    catalogueProgress: { u1: { step, total, stage, stages: ["analysis", "partition", "retrieval", "validation"] } },
+  });
+
+  it("replaces the status label with the tab's spinner while processing", () => {
+    const { container } = renderRow({ status: "processing" }, undefined, noopActions, progressState("analysis"));
+
+    // The spinner (the Pipeline tab's active-node idiom) stands in for the
+    // dot + "Processing" label.
+    expect(screen.queryByText("Processing")).not.toBeInTheDocument();
+    const spinner = container.querySelector("svg.animate-spin");
+    expect(spinner).toBeInTheDocument();
+    expect(spinner).toHaveClass("text-warning");
+    // The shimmer sweep rides the strip too.
+    expect(container.querySelector(".animate-shimmer")).toBeInTheDocument();
+  });
+
+  it("names the current run node in the counter, matching the Pipeline tab's walk", () => {
+    renderRow({ status: "processing" }, undefined, noopActions, progressState("analysis"));
+    expect(screen.getByText("· 1/5 Analyse artefact")).toBeInTheDocument();
+
+    cleanup();
+    renderRow({ status: "processing" }, undefined, noopActions, progressState("parse", 2));
+    expect(screen.getByText("· 2/5 Parse model reply")).toBeInTheDocument();
+  });
+
+  it("falls back to the bare counter when the event names an unknown stage", () => {
+    renderRow({ status: "processing" }, undefined, noopActions, progressState("mystery"));
+    expect(screen.getByText("· 1/5")).toBeInTheDocument();
+  });
+
+  it("keeps the dot + status label on non-processing rows, with no shimmer", () => {
+    const { container } = renderRow({ status: "ready" });
+    expect(screen.getByText("Ready")).toBeInTheDocument();
+    expect(container.querySelector(".animate-shimmer")).not.toBeInTheDocument();
+    expect(container.querySelector("svg.animate-spin")).not.toBeInTheDocument();
   });
 });

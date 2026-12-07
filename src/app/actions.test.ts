@@ -1,12 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
-import { useCallback, useLayoutEffect, useReducer, useRef } from "react";
+import { useCallback, useLayoutEffect, useReducer, useRef, type ChangeEvent } from "react";
 
 import { composeExportTable, computeColumnWidths, csvSafeCell, dragClamp, parsePreFlightError, useActions, type AppActions } from "./actions";
-import { _DEF } from "./defaults";
+import { CUSTOM_EMBEDDING_IMAGE_DEFAULT, CUSTOM_EMBEDDING_TEXT_DEFAULT, _DEF } from "./defaults";
 import { initialState, reducer, type Action, type AppState } from "./state";
 import type { AiResults, ArtefactRow, FieldSelection, Provider, Settings, VocabEmbeddingStatus } from "./types";
-import { CANCEL_ERROR, catalogueArtefact, cancelCatalogue } from "../lib/ai";
+import { CANCEL_ERROR, catalogueArtefact, cancelCatalogue, testEmbeddingConnection } from "../lib/ai";
+import { syncVocabSource } from "../lib/vocab";
 
 // The queue tests below drive useActions (the catalogue drainer) with the AI
 // transport mocked at the lib/ai boundary; everything else stays the real
@@ -15,6 +16,13 @@ vi.mock("../lib/ai", async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   catalogueArtefact: vi.fn(),
   cancelCatalogue: vi.fn(async () => {}),
+  testEmbeddingConnection: vi.fn(),
+}));
+
+// Only the sync call is replaced; the rest of lib/vocab stays real.
+vi.mock("../lib/vocab", async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  syncVocabSource: vi.fn(),
 }));
 
 describe("csvSafeCell", () => {
@@ -111,10 +119,10 @@ describe("composeExportTable", () => {
   function buildSettings(opts: { materialExport?: boolean; imageExport?: boolean } = {}): Settings {
     const s = _DEF();
     s.artefactFields = [
-      { id: "af-m", name: "Material", description: "", prompt: "", includeForAI: true, includeInExport: opts.materialExport ?? true, useColumnLetter: false, column: "" },
-      { id: "af-i", name: "Image", description: "", prompt: "", includeForAI: true, includeInExport: opts.imageExport ?? true, useColumnLetter: false, column: "" },
+      { id: "af-m", name: "Material", role: "value", description: "", prompt: "", includeForAI: true, includeInExport: opts.materialExport ?? true, useColumnLetter: false, column: "" },
+      { id: "af-i", name: "Image", role: "image", description: "", prompt: "", includeForAI: true, includeInExport: opts.imageExport ?? true, useColumnLetter: false, column: "" },
     ];
-    s.fields = [{ id: "fp", name: "Place", type: "open", layout: "row", prompt: "", vocabSources: [], maxComponents: 1 }];
+    s.fields = [{ id: "fp", name: "Place", type: "open", prompt: "", vocabSources: [], maxComponents: 1, netCount: null, shortlistCount: null }];
     return s;
   }
   const rows: ArtefactRow[] = [
@@ -150,7 +158,7 @@ describe("composeExportTable", () => {
 
   it("matches record keys with collapsed whitespace (wrapped multiline headers)", () => {
     const s = buildSettings();
-    s.artefactFields = [...(s.artefactFields || []), { id: "af-n", name: "Curator's Note", description: "", prompt: "", includeForAI: true, includeInExport: true, useColumnLetter: false, column: "" }];
+    s.artefactFields = [...(s.artefactFields || []), { id: "af-n", name: "Curator's Note", role: "value", description: "", prompt: "", includeForAI: true, includeInExport: true, useColumnLetter: false, column: "" }];
     const wrapped: ArtefactRow[] = [
       { uid: "u1", fileId: "f1", sourceName: "a.xlsx", status: "done", record: { "Curator's\nNote": "ivory inlay" } },
     ];
@@ -195,7 +203,7 @@ describe("parsePreFlightError", () => {
     return s;
   }
   const syncedEmbedding: VocabEmbeddingStatus = { status: "synced", providerId: "e1", model: "m", lastSyncedAt: "2026-10-09", rowsEmbedded: 3, lastError: null };
-  const vocabField = { id: "f1", name: "Material", type: "vocab" as const, layout: "row" as const, prompt: "", vocabSources: ["s1"], maxComponents: 1 };
+  const vocabField = { id: "f1", name: "Material", type: "vocab" as const, prompt: "", vocabSources: ["s1"], maxComponents: 1, netCount: null, shortlistCount: null };
   const vocabSource = (embedding: VocabEmbeddingStatus) => ({
     id: "s1", name: "AAT", files: [], fields: [], ingestionField: null, labelField: null, badgeField: null, embedding,
   });
@@ -366,6 +374,153 @@ describe("custom provider body kinds (useActions)", () => {
     ]));
     await act(async () => { await h.result.current.actions.saveProvCard("p1"); });
     expect(h.result.current.state.provCardError["p1"]).toBe("Needs a file form field for the image");
+  });
+});
+
+describe("embedding Test Connection (useActions)", () => {
+  afterEach(cleanup);
+
+  const testedSettings = (): Settings => ({
+    ..._DEF(),
+    embeddingProviders: [{
+      id: "e1", name: "Embeddings", baseUrl: "https://api.test/v1/embeddings", apiKey: "k",
+      model: "old", modelOptions: ["old"], connStatus: "ok",
+    }],
+  });
+
+  beforeEach(() => {
+    vi.mocked(testEmbeddingConnection).mockReset();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+
+  it("refreshes the model list even when the selected model fails its check", async () => {
+    // The provider was reached, so its list must reach the picker.
+    vi.mocked(testEmbeddingConnection).mockResolvedValueOnce({ ok: "", models: ["old", "new"], image_input: null, error: "HTTP 404: no endpoints" });
+    const h = renderHook(() => useHarness({ rows: [], settings: testedSettings() }));
+
+    await act(async () => { await h.result.current.actions.testEmbConn("e1"); });
+
+    const entry = h.result.current.state.embProviderDraft?.providers[0];
+    expect(entry?.modelOptions).toEqual(["old", "new"]);
+    expect(entry?.model).toBe("old");
+    expect(entry?.connStatus).toBe("err");
+    expect(h.result.current.state.embProvStatus["e1"]).toEqual({ test: "err", error: "HTTP 404: no endpoints" });
+  });
+
+  it("clears a stale pick so a model can be chosen from the refreshed list", async () => {
+    vi.mocked(testEmbeddingConnection).mockResolvedValueOnce({ ok: "", models: ["new"], image_input: null, error: "model 'old' isn't in this provider's model list" });
+    const h = renderHook(() => useHarness({ rows: [], settings: testedSettings() }));
+
+    await act(async () => { await h.result.current.actions.testEmbConn("e1"); });
+
+    const entry = h.result.current.state.embProviderDraft?.providers[0];
+    expect(entry?.model).toBe("");
+    expect(entry?.modelOptions).toEqual(["new"]);
+    expect(entry?.connStatus).toBe("err");
+  });
+
+  it("keeps the list and model when the provider serves no listing", async () => {
+    vi.mocked(testEmbeddingConnection).mockResolvedValueOnce({ ok: "", models: [], image_input: null });
+    const h = renderHook(() => useHarness({ rows: [], settings: testedSettings() }));
+
+    await act(async () => { await h.result.current.actions.testEmbConn("e1"); });
+
+    const entry = h.result.current.state.embProviderDraft?.providers[0];
+    expect(entry?.model).toBe("old");
+    expect(entry?.modelOptions).toEqual(["old"]);
+    expect(entry?.connStatus).toBe("ok");
+    expect(h.result.current.state.embProvStatus["e1"]).toEqual({ test: "ok", error: undefined });
+  });
+
+  it("leaves the list untouched when the command itself fails", async () => {
+    vi.mocked(testEmbeddingConnection).mockRejectedValueOnce("HTTP 401: bad key");
+    const h = renderHook(() => useHarness({ rows: [], settings: testedSettings() }));
+
+    await act(async () => { await h.result.current.actions.testEmbConn("e1"); });
+
+    const entry = h.result.current.state.embProviderDraft?.providers[0];
+    expect(entry?.model).toBe("old");
+    expect(entry?.modelOptions).toEqual(["old"]);
+    expect(entry?.connStatus).toBe("err");
+    expect(h.result.current.state.embProvStatus["e1"]).toEqual({ test: "err", error: "HTTP 401: bad key" });
+  });
+});
+
+describe("custom embedding provider (useActions)", () => {
+  afterEach(cleanup);
+
+  const customSettings = (): Settings => ({
+    ..._DEF(),
+    embeddingProviders: [{
+      id: "e1", name: "Embeddings", baseUrl: "https://gw.example/embed", apiKey: "k",
+      model: "", apiFormat: "openai", connStatus: "untested",
+    }],
+  });
+
+  it("switching to the custom format seeds both request bodies", () => {
+    const h = renderHook(() => useHarness({ rows: [], settings: customSettings() }));
+    act(() => h.result.current.actions.setEmbProvApiFormat("e1", "custom"));
+    const entry = h.result.current.state.embProviderDraft?.providers[0];
+    expect(entry?.apiFormat).toBe("custom");
+    expect(entry?.connStatus).toBe("untested");
+    expect(entry?.textTemplate).toBe(CUSTOM_EMBEDDING_TEXT_DEFAULT);
+    expect(entry?.imageTemplate).toBe(CUSTOM_EMBEDDING_IMAGE_DEFAULT);
+  });
+
+  it("typed bodies survive a round trip through another format", () => {
+    const h = renderHook(() => useHarness({ rows: [], settings: customSettings() }));
+    act(() => h.result.current.actions.setEmbProvApiFormat("e1", "custom"));
+    act(() => h.result.current.actions.setEmbProvTextTemplate("e1", '{"texts":"{{input}}"}'));
+    act(() => h.result.current.actions.setEmbProvApiFormat("e1", "openai"));
+    act(() => h.result.current.actions.setEmbProvApiFormat("e1", "custom"));
+    expect(h.result.current.state.embProviderDraft?.providers[0]?.textTemplate).toBe('{"texts":"{{input}}"}');
+  });
+
+  it("blocked saves name the exact defect", async () => {
+    const h = renderHook(() => useHarness({ rows: [], settings: customSettings() }));
+    act(() => h.result.current.actions.setEmbProvApiFormat("e1", "custom"));
+    await act(async () => { await h.result.current.actions.saveEmbProvCard("e1"); });
+    expect(h.result.current.state.embProvCardError["e1"]).toBe("Needs a model");
+
+    act(() => h.result.current.actions.setEmbProvModel("e1", "embed-1"));
+    act(() => h.result.current.actions.setEmbProvTextTemplate("e1", "{ not json"));
+    await act(async () => { await h.result.current.actions.saveEmbProvCard("e1"); });
+    expect(h.result.current.state.embProvCardError["e1"]).toBe("Text request must be valid JSON");
+
+    act(() => h.result.current.actions.setEmbProvTextTemplate("e1", '{"model":"{{model}}"}'));
+    await act(async () => { await h.result.current.actions.saveEmbProvCard("e1"); });
+    expect(h.result.current.state.embProvCardError["e1"]).toBe('Text request must include "{{input}}"');
+
+    act(() => h.result.current.actions.setEmbProvTextTemplate("e1", '{"input":"{{input}}"}'));
+    act(() => h.result.current.actions.setEmbProvImageTemplate("e1", '{"model":"{{model}}"}'));
+    await act(async () => { await h.result.current.actions.saveEmbProvCard("e1"); });
+    expect(h.result.current.state.embProvCardError["e1"]).toBe('Image request must include "{{image}}"');
+  });
+
+  it("saving a custom card persists the typed fields", async () => {
+    const h = renderHook(() => useHarness({ rows: [], settings: customSettings() }));
+    act(() => h.result.current.actions.setEmbProvApiFormat("e1", "custom"));
+    act(() => h.result.current.actions.setEmbProvModel("e1", "embed-1"));
+    act(() => h.result.current.actions.setEmbProvAuthHeader("e1", "x-api-key"));
+    await act(async () => { await h.result.current.actions.saveEmbProvCard("e1"); });
+    expect(h.result.current.state.settings.embeddingProviders[0]).toMatchObject({
+      apiFormat: "custom", model: "embed-1", authHeader: "x-api-key",
+      textTemplate: CUSTOM_EMBEDDING_TEXT_DEFAULT, imageTemplate: CUSTOM_EMBEDDING_IMAGE_DEFAULT,
+    });
+  });
+
+  it("discarding a custom card restores its persisted fields", () => {
+    const settings = customSettings();
+    settings.embeddingProviders[0] = {
+      ...settings.embeddingProviders[0], apiFormat: "custom", model: "embed-1",
+      authHeader: "x-api-key", textTemplate: '{"texts":"{{input}}"}', imageTemplate: '{"image":"{{image}}"}',
+    };
+    const h = renderHook(() => useHarness({ rows: [], settings }));
+    act(() => h.result.current.actions.setEmbProvTextTemplate("e1", "changed"));
+    act(() => h.result.current.actions.discardEmbProvCard("e1"));
+    expect(h.result.current.state.embProviderDraft?.providers[0]).toMatchObject({
+      authHeader: "x-api-key", textTemplate: '{"texts":"{{input}}"}', imageTemplate: '{"image":"{{image}}"}',
+    });
   });
 });
 
@@ -554,5 +709,79 @@ describe("queue sequencing (useActions)", () => {
     // Stop empties the work list: queued rows return to `ready` (under
     // auto-FIFO a leftover queued row would resume instantly).
     expect(h.result.current.state.results.map((r) => r.status)).toEqual(["cancelled", "ready"]);
+  });
+});
+
+describe("vocab sync failure (useActions)", () => {
+  afterEach(cleanup);
+
+  // A source last synced with the OLD model while the active provider now runs
+  // a NEW one: the first attempt rebuilds, and a failure part-way must not make
+  // the retry rebuild again (that would drop the rows already saved).
+  function switchedModelSettings(): Settings {
+    const s = _DEF();
+    s.embeddingProviders = [{ id: "e1", name: "Emb", baseUrl: "https://b", apiKey: "k", model: "new-model" }];
+    s.activeEmbeddingProvider = "e1";
+    s.vocabSources = [{
+      id: "s1", name: "AAT", fields: [],
+      files: [{ id: "f1", filename: "a.csv", addedDate: "2026-12-01", sizeBytes: 1 }],
+      embedding: { status: "stale", providerId: "e1", model: "old-model", lastSyncedAt: "2026-12-01", rowsEmbedded: 3, lastError: null },
+    }];
+    return s;
+  }
+
+  it("a failed rebuild keeps the new model so the retry resumes instead of rebuilding", async () => {
+    const sync = vi.mocked(syncVocabSource);
+    sync.mockReset().mockRejectedValue(new Error("HTTP 429: slow down"));
+    const h = renderHook(() => useHarness({ rows: [], settings: switchedModelSettings() }));
+
+    await act(async () => { await h.result.current.actions.syncVocabSource("s1"); });
+    expect(sync.mock.calls[0][4]).toBe(true); // first attempt: model switched → rebuild
+    expect(h.result.current.state.settings.vocabSources[0].embedding).toMatchObject({
+      status: "error", model: "new-model", lastError: "HTTP 429: slow down",
+    });
+
+    await act(async () => { await h.result.current.actions.syncVocabSource("s1"); });
+    expect(sync.mock.calls[1][4]).toBe(false); // retry: resume by hash
+  });
+});
+
+describe("provider base-URL gate (useActions)", () => {
+  afterEach(cleanup);
+
+  const provSettings = (baseUrl: string): Settings => ({
+    ..._DEF(),
+    providers: [{
+      id: "p1", name: "Gateway", baseUrl, apiKey: "k", model: "m",
+      apiFormat: "openai", connStatus: "untested",
+    }],
+  });
+
+  const setBaseUrl = (h: { result: { current: Harness } }, value: string) =>
+    act(() => h.result.current.actions.setProvF("p1", "baseUrl", { target: { value } } as ChangeEvent<HTMLInputElement>));
+
+  it("Save blocks a public plain-http URL and states the rule", async () => {
+    const h = renderHook(() => useHarness({ rows: [], settings: provSettings("https://api.test/x") }));
+    act(() => h.result.current.actions.setProvBodyKind("p1", "json"));
+    setBaseUrl(h, "http://example.com");
+    await act(async () => { await h.result.current.actions.saveProvCard("p1"); });
+    expect(h.result.current.state.provCardError["p1"]).toBe(
+      "Base URL must be https:// — plain http is allowed only for localhost and LAN addresses",
+    );
+    // Blocked before persist: settings keep the last saved URL.
+    expect(h.result.current.state.settings.providers[0].baseUrl).toBe("https://api.test/x");
+  });
+
+  it("Save accepts localhost http and public https", async () => {
+    const h = renderHook(() => useHarness({ rows: [], settings: provSettings("https://api.test/x") }));
+    act(() => h.result.current.actions.setProvBodyKind("p1", "json"));
+    setBaseUrl(h, "http://localhost:11434");
+    await act(async () => { await h.result.current.actions.saveProvCard("p1"); });
+    expect(h.result.current.state.provCardError["p1"] ?? null).toBeNull();
+    expect(h.result.current.state.settings.providers[0].baseUrl).toBe("http://localhost:11434");
+
+    setBaseUrl(h, "https://api.openai.com/v1");
+    await act(async () => { await h.result.current.actions.saveProvCard("p1"); });
+    expect(h.result.current.state.settings.providers[0].baseUrl).toBe("https://api.openai.com/v1");
   });
 });

@@ -1,14 +1,15 @@
-import { AlertCircle, Ban, Download, FileSpreadsheet, Package, RotateCcw, Search, SearchX, SlidersHorizontal, Trash2, X, Zap } from "lucide-react";
-import { useState } from "react";
+import { Ban, Download, Package, RotateCcw, Search, SearchX, SlidersHorizontal, Zap } from "lucide-react";
 import type { AppActions } from "../../app/actions";
 import type { AppState } from "../../app/state";
 import type { ArtefactRow } from "../../app/types";
 import { recordValueFor } from "../../lib/spreadsheet";
-import { ResultRow } from "./ResultRow";
+import { ResultGroup } from "./ResultGroup";
 import { ExpandCollapseAll } from "@/components/common/ExpandCollapseAll";
+import { SectionLabel } from "@/components/common/SectionLabel";
+import { DestructiveBanner } from "@/components/common/DestructiveBanner";
+import { useConfirmingTarget } from "../../hooks/useConfirmingTarget";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import {
   DropdownMenu,
@@ -31,14 +32,6 @@ interface Props {
   state: AppState;
   actions: AppActions;
   convertFileSrc: (path: string) => string;
-}
-
-/** Group pill label: a bare count until processing starts, `n/m … OK` while
-    partly done, plain `m … OK` once every visible record is done. */
-function recordsPill(total: number, done: number): string {
-  const n = `${total} record${total === 1 ? "" : "s"}`;
-  if (done === 0) return n;
-  return done === total ? `${n} OK` : `${done}/${n} OK`;
 }
 
 export function ResultsPanel({ state, actions, convertFileSrc }: Props) {
@@ -93,15 +86,8 @@ export function ResultsPanel({ state, actions, convertFileSrc }: Props) {
   // fileId whose delete-all confirmation is currently open: the whole group
   // tints so the target stays identifiable behind the dialog. deleteFileRows
   // resolves exactly when the dialog closes (either answer).
-  const [confirmingDeleteFileId, setConfirmingDeleteFileId] = useState<string | null>(null);
-  const handleDeleteGroup = async (fileId: string) => {
-    setConfirmingDeleteFileId(fileId);
-    try {
-      await actions.deleteFileRows(fileId);
-    } finally {
-      setConfirmingDeleteFileId(null);
-    }
-  };
+  const { confirming: confirmingDeleteFileId, run: runDeleteGroup } = useConfirmingTarget<string>();
+  const handleDeleteGroup = (fileId: string) => runDeleteGroup(fileId, () => actions.deleteFileRows(fileId));
 
   const afAll = settings.artefactFields.length > 0 && state.searchColsAf.length === settings.artefactFields.length;
   const catAll = settings.fields.length > 0 && state.searchColsCat.length === settings.fields.length;
@@ -115,8 +101,8 @@ export function ResultsPanel({ state, actions, convertFileSrc }: Props) {
     <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
       {/* Sticky header — only when there are result rows to act on. */}
       {hasResults && (
-      <div className="bg-card border-b sticky top-0 z-10 flex shrink-0 items-center gap-2 px-5 py-2.25">
-        <span className="text-muted-foreground text-xs font-semibold uppercase tracking-[0.12em]">Results</span>
+      <div className="bg-card border-b sticky top-0 z-10 flex shrink-0 items-center gap-2 px-5 py-2">
+        <SectionLabel compact>Results</SectionLabel>
         <Badge variant="secondary" className="text-[13px]">{visibleCount}</Badge>
         {/* Column picker — multi-select across AF and catalogue columns, scoped
             to the search box. The trigger shows a count of active columns so
@@ -130,51 +116,27 @@ export function ResultsPanel({ state, actions, convertFileSrc }: Props) {
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="start" className="w-64">
-            <DropdownMenuLabel className="flex items-center justify-between">
-              <span>Artefact File</span>
-              <button
-                type="button"
-                onClick={() => actions.setSearchColsAf(afAll ? [] : settings.artefactFields.map((f) => f.id))}
-                className="text-primary hover:text-primary/80 text-[11px] font-medium normal-case tracking-normal"
-              >
-                {afAll ? "Clear" : "All"}
-              </button>
-            </DropdownMenuLabel>
-            {settings.artefactFields.length === 0 ? (
-              <div className="text-muted-foreground px-2 py-1 text-[13px] italic">No columns configured</div>
-            ) : settings.artefactFields.map((f) => (
-              <DropdownMenuCheckboxItem
-                key={f.id}
-                checked={state.searchColsAf.includes(f.id)}
-                onCheckedChange={() => actions.toggleSearchColAf(f.id)}
-                onSelect={(e) => e.preventDefault()}
-              >
-                {f.name || "Untitled column"}
-              </DropdownMenuCheckboxItem>
-            ))}
+            <ColumnGroup
+              label="Artefact File"
+              all={afAll}
+              onAll={(next) => actions.setSearchColsAf(next ? settings.artefactFields.map((f) => f.id) : [])}
+              empty="No columns configured"
+              untitled="Untitled column"
+              fields={settings.artefactFields}
+              checked={state.searchColsAf}
+              onToggle={actions.toggleSearchColAf}
+            />
             <DropdownMenuSeparator />
-            <DropdownMenuLabel className="flex items-center justify-between">
-              <span>Catalogue Fields</span>
-              <button
-                type="button"
-                onClick={() => actions.setSearchColsCat(catAll ? [] : settings.fields.map((f) => f.id))}
-                className="text-primary hover:text-primary/80 text-[11px] font-medium normal-case tracking-normal"
-              >
-                {catAll ? "Clear" : "All"}
-              </button>
-            </DropdownMenuLabel>
-            {settings.fields.length === 0 ? (
-              <div className="text-muted-foreground px-2 py-1 text-[13px] italic">No fields configured</div>
-            ) : settings.fields.map((f) => (
-              <DropdownMenuCheckboxItem
-                key={f.id}
-                checked={state.searchColsCat.includes(f.id)}
-                onCheckedChange={() => actions.toggleSearchColCat(f.id)}
-                onSelect={(e) => e.preventDefault()}
-              >
-                {f.name || "Untitled field"}
-              </DropdownMenuCheckboxItem>
-            ))}
+            <ColumnGroup
+              label="Catalogue Fields"
+              all={catAll}
+              onAll={(next) => actions.setSearchColsCat(next ? settings.fields.map((f) => f.id) : [])}
+              empty="No fields configured"
+              untitled="Untitled field"
+              fields={settings.fields}
+              checked={state.searchColsCat}
+              onToggle={actions.toggleSearchColCat}
+            />
           </DropdownMenuContent>
         </DropdownMenu>
         <div className="bg-input focus-within:ring-ring/20 relative flex min-w-0 flex-1 items-center overflow-hidden rounded-md">
@@ -186,7 +148,7 @@ export function ResultsPanel({ state, actions, convertFileSrc }: Props) {
             className="border-0 bg-transparent pl-8 shadow-none focus-visible:ring-0"
           />
         </div>
-        <Select value={state.resultsFilter} onValueChange={(v) => actions.setFilter({ target: { value: v } } as React.ChangeEvent<HTMLSelectElement>)}>
+        <Select value={state.resultsFilter} onValueChange={actions.setFilter}>
           <SelectTrigger className="text-muted-foreground h-8 w-auto gap-1 text-[13px]">
             <SelectValue />
           </SelectTrigger>
@@ -237,16 +199,20 @@ export function ResultsPanel({ state, actions, convertFileSrc }: Props) {
       {/* Run/export feedback lives here, next to the controls that trigger it:
           queue pre-flight failures (Start) and blocked exports (Export). */}
       {hasResults && state.parseError && (
-        <AlertBanner message={state.parseError} onDismiss={actions.dismissParseError} />
+        <DestructiveBanner onDismiss={actions.dismissParseError} dismissLabel="Dismiss" className="mx-5 my-2">
+          {state.parseError}
+        </DestructiveBanner>
       )}
       {hasResults && state.exportWarning && (
-        <AlertBanner message={state.exportWarning} onDismiss={actions.dismissExportWarning} />
+        <DestructiveBanner onDismiss={actions.dismissExportWarning} dismissLabel="Dismiss" className="mx-5 my-2">
+          {state.exportWarning}
+        </DestructiveBanner>
       )}
       {/* Column header — table chrome for the rows above; hidden alongside it. */}
       {hasResults && (
       <div className="bg-muted/70 border-border/60 grid grid-cols-[80px_1fr] shrink-0 border-b px-5 py-1.5">
         {["S/N", "Status"].map((h) => (
-          <span key={h} className="text-muted-foreground text-xs uppercase tracking-[0.1em]">{h}</span>
+          <SectionLabel key={h}>{h}</SectionLabel>
         ))}
       </div>
       )}
@@ -268,62 +234,60 @@ export function ResultsPanel({ state, actions, convertFileSrc }: Props) {
           </div>
         </div>
       ) : (
-        groups.map((g) => {
-          // Tallies track the visible (filtered) rows, like the count itself.
-          const done = g.rows.filter((r) => r.status === "done").length;
-          const errors = g.rows.filter((r) => r.status === "error").length;
-          const cancelled = g.rows.filter((r) => r.status === "cancelled").length;
-          return (
-            <div key={g.fileId} className={cn(confirmingDeleteFileId === g.fileId && "bg-destructive/10")}>
-              <div className="bg-muted/70 border-border/60 flex shrink-0 items-center gap-2 border-b px-5 py-1.5">
-                <FileSpreadsheet className="text-primary size-3.5 shrink-0" />
-                <span className="text-muted-foreground min-w-0 truncate text-[13px] font-medium">{g.sourceName}</span>
-                <Badge variant="secondary" className="text-[11px]">{recordsPill(g.rows.length, done)}</Badge>
-                {errors > 0 && (
-                  <Badge variant="destructive" className="text-[11px]">{errors} error{errors === 1 ? "" : "s"}</Badge>
-                )}
-                {cancelled > 0 && (
-                  <Badge variant="outline" className="text-[11px]">{cancelled} cancelled</Badge>
-                )}
-                <span className="flex-1" />
-                <Button
-                  onClick={() => void handleDeleteGroup(g.fileId)}
-                  variant="ghost"
-                  size="icon-sm"
-                  aria-label={`Delete all records from ${g.sourceName}`}
-                  className={cn("text-muted-foreground hover:text-destructive", confirmingDeleteFileId === g.fileId && "text-destructive")}
-                >
-                  <Trash2 className="size-3" />
-                </Button>
-              </div>
-              {g.rows.map((row, i) => (
-                <ResultRow key={row.uid} row={row} index={i + 1} state={state} actions={actions} convertFileSrc={convertFileSrc} />
-              ))}
-            </div>
-          );
-        })
+        groups.map((g) => (
+          <ResultGroup
+            key={g.fileId}
+            group={g}
+            state={state}
+            actions={actions}
+            convertFileSrc={convertFileSrc}
+            confirmingDelete={confirmingDeleteFileId === g.fileId}
+            onDelete={() => void handleDeleteGroup(g.fileId)}
+          />
+        ))
       )}
     </div>
   );
 }
 
-/** Blocking, dismissible, destructive notice — the shared treatment for the
-    queue pre-flight error and the export warning. */
-function AlertBanner({ message, onDismiss }: { message: string; onDismiss: () => void }) {
+/** One column-picker group: its label row with the All/Clear toggle, then the
+ *  checkbox items (or the empty line). The Artefact File and Catalogue Fields
+ *  pickers are the same UI over different column lists — one component so the
+ *  two can't drift. */
+function ColumnGroup({ label, all, onAll, empty, untitled, fields, checked, onToggle }: {
+  label: string;
+  all: boolean;
+  onAll: (next: boolean) => void;
+  empty: string;
+  untitled: string;
+  fields: { id: string; name: string }[];
+  checked: string[];
+  onToggle: (id: string) => void;
+}) {
   return (
-    <Card className="bg-destructive/10 border-destructive/20 mx-5 my-2 rounded-md py-2.5">
-      <div className="flex items-start gap-1.25 px-3">
-        <AlertCircle className="text-destructive mt-0.5 size-3 shrink-0" />
-        <div className="text-destructive flex-1 text-sm">{message}</div>
-        <Button
-          onClick={onDismiss}
-          variant="ghost"
-          size="icon"
-          className="text-muted-foreground hover:text-destructive -mt-1 -mr-1 size-6"
+    <>
+      <DropdownMenuLabel className="flex items-center justify-between">
+        <span>{label}</span>
+        <button
+          type="button"
+          onClick={() => onAll(!all)}
+          className="text-primary hover:text-primary/80 text-[11px] font-medium normal-case tracking-normal"
         >
-          <X className="size-3" />
-        </Button>
-      </div>
-    </Card>
+          {all ? "Clear" : "All"}
+        </button>
+      </DropdownMenuLabel>
+      {fields.length === 0 ? (
+        <div className="text-muted-foreground px-2 py-1 text-[13px] italic">{empty}</div>
+      ) : fields.map((f) => (
+        <DropdownMenuCheckboxItem
+          key={f.id}
+          checked={checked.includes(f.id)}
+          onCheckedChange={() => onToggle(f.id)}
+          onSelect={(e) => e.preventDefault()}
+        >
+          {f.name || untitled}
+        </DropdownMenuCheckboxItem>
+      ))}
+    </>
   );
 }

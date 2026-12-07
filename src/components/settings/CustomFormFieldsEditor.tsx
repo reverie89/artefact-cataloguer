@@ -1,9 +1,15 @@
-import { Plus, X } from "lucide-react";
+import { flexRender } from "@tanstack/react-table";
+import { X } from "lucide-react";
 import { CUSTOM_TOKENS_HINT } from "../../app/defaults";
 import type { ProviderFormField } from "../../app/types";
+import { useRowTable, createRowColumnHelper } from "../../hooks/useRowTable";
+import { rowShade } from "../../lib/rowShade";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table";
 import { Field, Segmented } from "./FormControls";
+import { AddButton } from "@/components/common/AddButton";
+import { cn } from "@/lib/utils";
 
 /** The form-row type Segmented options: text rows carry tokens (or literal
  *  values); file rows carry the artefact image as a binary part (no value). */
@@ -11,6 +17,8 @@ const FIELD_TYPE_OPTIONS: { value: "text" | "file"; label: string }[] = [
   { value: "text", label: "Text" },
   { value: "file", label: "File" },
 ];
+
+const formColumn = createRowColumnHelper<ProviderFormField>();
 
 interface Props {
   fields: ProviderFormField[];
@@ -25,51 +33,84 @@ export function CustomFormFieldsEditor({ fields, onChange }: Props) {
   const remove = (i: number) => onChange(fields.filter((_, j) => j !== i));
   const add = () => onChange([...fields, { key: "", type: "text", value: "" }]);
 
+  // Rows are positional: a field's identity is its place in the list, which
+  // is also its place on the wire.
+  const table = useRowTable({
+    data: fields,
+    getRowId: (_field, index) => String(index),
+    columns: formColumn.columns([
+      formColumn.accessor("key", {
+        cell: ({ row }) => (
+          <Input
+            value={row.original.key}
+            onChange={(e) => update(row.index, { key: e.target.value })}
+            placeholder="name"
+            aria-label="Field name"
+            className="h-8 min-w-0"
+          />
+        ),
+      }),
+      formColumn.accessor("type", {
+        cell: ({ row }) => (
+          <Segmented
+            options={FIELD_TYPE_OPTIONS}
+            value={row.original.type}
+            onChange={(v) => update(row.index, { type: v as "text" | "file" })}
+          />
+        ),
+      }),
+      formColumn.display({
+        id: "value",
+        cell: ({ row }) =>
+          row.original.type === "text" ? (
+            <Input
+              value={row.original.value ?? ""}
+              onChange={(e) => update(row.index, { value: e.target.value })}
+              placeholder="value"
+              aria-label="Field value"
+              className="h-8 min-w-0"
+            />
+          ) : (
+            <span className="text-muted-foreground block truncate text-sm">the artefact image</span>
+          ),
+      }),
+      formColumn.display({
+        id: "remove",
+        cell: ({ row }) => (
+          <Button
+            onClick={() => remove(row.index)}
+            variant="outline"
+            size="icon"
+            title={`Remove field ${row.original.key || `#${row.index + 1}`}`}
+            className="size-8"
+          >
+            <X className="size-3.5" />
+          </Button>
+        ),
+      }),
+    ]),
+  });
+
   return (
     <Field
       label="Form fields"
       desc={`File fields send the artefact image as a file part. ${CUSTOM_TOKENS_HINT}`}
     >
       <div className="flex flex-col gap-1.5">
-        {fields.map((f, i) => (
-          <div key={i} className="flex items-center gap-1.5">
-            <Input
-              value={f.key}
-              onChange={(e) => update(i, { key: e.target.value })}
-              placeholder="name"
-              aria-label="Field name"
-              className="h-8 min-w-0 flex-1"
-            />
-            <Segmented
-              options={FIELD_TYPE_OPTIONS}
-              value={f.type}
-              onChange={(v) => update(i, { type: v as "text" | "file" })}
-            />
-            {f.type === "text" ? (
-              <Input
-                value={f.value ?? ""}
-                onChange={(e) => update(i, { value: e.target.value })}
-                placeholder="value"
-                aria-label="Field value"
-                className="h-8 min-w-0 flex-1"
-              />
-            ) : (
-              <span className="text-muted-foreground min-w-0 flex-1 truncate text-sm">the artefact image</span>
-            )}
-            <Button
-              onClick={() => remove(i)}
-              variant="outline"
-              size="icon"
-              title={`Remove field ${f.key || `#${i + 1}`}`}
-              className="size-8 shrink-0"
-            >
-              <X className="size-3.5" />
-            </Button>
-          </div>
-        ))}
-        <Button onClick={add} variant="outline" size="sm" className="text-muted-foreground w-fit border-dashed">
-          <Plus className="size-3" /><span>Add field</span>
-        </Button>
+        <Table className="w-full">
+          <TableBody>
+            {table.getRowModel().rows.map((row) => (
+              <TableRow key={row.id} className={rowShade(row.index)}>
+                {row.getVisibleCells().map((cell) => (
+                  <TableCell key={cell.id} className={cn("px-1 py-0.5", cell.column.id === "remove" && "w-12 pr-1")}>
+                    {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                  </TableCell>
+                ))}
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+        <AddButton fit label="Add field" onClick={add} />
       </div>
     </Field>
   );

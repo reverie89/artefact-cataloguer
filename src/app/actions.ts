@@ -1,29 +1,30 @@
-// All user actions as a single hook, mirroring the reference DCLogic methods.
-// Heavy async work (parsing, image extraction, AI) lives here; pure settings
-// mutations dispatch PATCH_SETTINGS and the debounced saver persists them.
+// All user actions as a single hook. Heavy async work (parsing, image
+// extraction, AI) lives here; pure settings mutations dispatch PATCH_SETTINGS
+// and the debounced saver persists them.
 
 import { useCallback, useEffect, useRef } from "react";
 import ExcelJS from "exceljs";
 import { save } from "@tauri-apps/plugin-dialog";
-import { writeTextFile, writeFile, readFile } from "@tauri-apps/plugin-fs";
+import { writeFile, readFile } from "@tauri-apps/plugin-fs";
 
 import { useDropZone } from "../hooks/useDropZone";
-import type { Action, AppState, ArtefactDraft, EditableArtefactFieldKey, EditableCatalogueFieldKey, EmbeddingProviderDraft, FieldDraft, ProviderDraft, ProviderDraftEntry, VocabDraft } from "./state";
-import { artefactDraftFromSettings, embeddingProviderDraftFromSettings, providerDraftFromSettings, vocabDraftFromSettings } from "./state";
-import { _DEF_AF, _DEF_ARTEFACT_ANALYSIS_SYSTEM_PROMPT_INSTRUCTION, CUSTOM_FORM_FIELDS_DEFAULT, CUSTOM_MESSAGE_DEFAULT, fmt, gid, IMAGE_PANE_W, SOURCE_LABEL_W } from "./defaults";
-import type { ApiFormat, AiResults, ArtefactField, ArtefactRow, CatalogueField, CustomBodyKind, EmbeddingApiFormat, EmbeddingProvider, FieldSelection, Provider, ProviderFormField, Settings, SettingsTab, ThinkingEffort, VocabEmbeddingStatus } from "./types";
+import type { Action, AppState, ArtefactDraft, EditableArtefactFieldKey, EditableCatalogueFieldKey, EmbeddingProviderDraft, EmbeddingProviderDraftEntry, FieldDraft, ProviderDraft, ProviderDraftEntry, VocabDraft } from "./state";
+import { artefactDraftFromSettings, blankEmbeddingProviderEntry, blankProviderEntry, embeddingProviderDraftEntry, embeddingProviderDraftFromSettings, embeddingProviderFromDraft, providerDraftEntry, providerDraftFromSettings, providerFromDraft, vocabDraftFromSettings } from "./state";
+import { _DEF_AF, _DEF_ARTEFACT_ANALYSIS_SYSTEM_PROMPT_INSTRUCTION, _DEF_PARTITION_SYSTEM_PROMPT_INSTRUCTION, CUSTOM_EMBEDDING_IMAGE_DEFAULT, CUSTOM_EMBEDDING_TEXT_DEFAULT, CUSTOM_FORM_FIELDS_DEFAULT, CUSTOM_MESSAGE_DEFAULT, fmt, gid, IMAGE_PANE_W, SOURCE_LABEL_W, normalizeArtefactField } from "./defaults";
+import type { ApiFormat, AiResults, ArtefactRow, CustomBodyKind, EmbeddingApiFormat, EmbeddingProvider, FieldSelection, Provider, ProviderFormField, Settings, SettingsTab, ThinkingEffort, VocabColumnRole, VocabEmbeddingStatus } from "./types";
 import { isTabDirty } from "./drafts";
-import { isImageRoleName, parseArtefactFile, recordValueFor } from "../lib/spreadsheet";
+import { parseArtefactFile, recordValueFor } from "../lib/spreadsheet";
 import { extractImagesFromXlsx } from "../lib/images";
 import { columnWidthChars, fitWithin, imageDimensions, rowHeightPoints } from "../lib/imageMeta";
-import { catalogueArtefact, cancelCatalogue, CANCEL_ERROR, downgradeKeylessConnOk, testConnection, testEmbeddingConnection, activeProvider, activeEmbeddingProvider, findUnsyncedVocabField, findVocabFieldWithoutEmbedding } from "../lib/ai";
+import { applyEmbeddingConnectionTest, baseUrlProblem, catalogueArtefact, cancelCatalogue, CANCEL_ERROR, downgradeKeylessConnOk, embeddingTemplateError, testConnection, testEmbeddingConnection, activeProvider, activeEmbeddingProvider, findUnsyncedVocabField, findVocabFieldWithoutEmbedding } from "../lib/ai";
 import * as vocabLib from "../lib/vocab";
 import type { StagedVocabFile } from "../lib/vocab";
 import { pushLog } from "../lib/logs";
-import { withDefaultSettings, migrateLegacyVocabularyLists, migrateLegacyVisionPromptKey, stripBuiltinLegacyVocabFields, type DebouncedSaver } from "../lib/store";
-import { PersistedSettingsSchema } from "./schema";
+import { formatPicks } from "../lib/pipelineFlow";
+import { type DebouncedSaver } from "../lib/store";
 import type { ConfirmDeleteOptions } from "../components/common/ConfirmDialog";
-import { emptyEmbedding, markStaleIfSynced, newVocabSource, sourceWithAddedFiles, sourceWithRemovedFile, syncInputsChanged, updateVocabSource, withoutVocabSource, withReorderedVocabSources } from "./vocabSettings";
+import { emptyEmbedding, markStaleIfSynced, newVocabSource, reconcileEmbedding, sourceWithAddedFiles, sourceWithRemovedFile, syncInputsChanged, updateVocabSource, withoutVocabSource, withReorderedVocabSources } from "./vocabSettings";
+import { roleAffectsRetrieval, termFieldName, toRustSyncFields } from "./vocabColumnRoles";
 
 /** Extract a display string from a rejected promise. Tauri commands returning
  *  `Result<T, String>` reject with the bare string; JS failures reject with
@@ -32,6 +33,22 @@ function errText(e: unknown): string {
   if (typeof e === "string") return e;
   if (e instanceof Error) return e.message;
   return String(e);
+}
+
+/** Immutably map one id-keyed list entry — the core both provider drafts'
+ *  per-row edit mappers share. */
+function mapById<T extends { id: string }>(list: T[], id: string, fn: (e: T) => T): T[] {
+  return list.map((e) => (e.id === id ? fn(e) : e));
+}
+
+/** Reorder an id-keyed list into `ids`' order. Returns null unless `ids` is a
+ *  permutation of the list's own ids — draft-only ids (new unsaved rows) or
+ *  missing ids leave the list untouched. The one reorder guard + map every
+ *  drag-sortable list shares. */
+function reorderedById<T extends { id: string }>(list: T[], ids: string[]): T[] | null {
+  const byId = new Map(list.map((e) => [e.id, e] as const));
+  const ordered = ids.map((id) => byId.get(id)).filter((e): e is T => !!e);
+  return ordered.length === list.length ? ordered : null;
 }
 
 /** Zoom-corrected clamp for splitter drags: the app root carries
@@ -49,7 +66,7 @@ export interface AppActions {
   /** Leaves Settings for the main screen. If the current settings tab has
    *  unsaved changes, prompts to discard first (returns true on proceed). */
   goMain(): Promise<void>;
-  goSettings(tab?: SettingsTab): void;
+  goSettings(tab: SettingsTab): void;
   /** Switches settings tab. If the current tab has unsaved changes, prompts to
    *  discard first. */
   setTab(t: SettingsTab): Promise<void>;
@@ -111,7 +128,7 @@ export interface AppActions {
 
   // results
   toggleRow(uid: string): void;
-  setFilter(e: React.ChangeEvent<HTMLSelectElement>): void;
+  setFilter(value: string): void;
   setSearch(e: React.ChangeEvent<HTMLInputElement>): void;
   /** Toggle an artefact-file column in/out of the results search scope. The
    *  scope may be emptied — searching an empty scope yields no matches. */
@@ -125,10 +142,8 @@ export interface AppActions {
   /** Dismiss the transient export warning banner. */
   dismissExportWarning(): void;
   exportResults(): Promise<void>;
-  onTriggerClick(key: string): void;
-  setFieldSearch(key: string, val: string): void;
   /** Pick a vocab term for a field's selection: single-pick fields replace
-   *  the selection (and close the dropdown), multi-component fields toggle
+   *  the selection (the picker closes itself), multi-component fields toggle
    *  the term in/out. */
   toggleFieldValue(key: string, value: string, source: "ai" | "vocab" | "manual", listName: string, similarity: number | null, multi: boolean): void;
   clearField(key: string): void;
@@ -146,7 +161,7 @@ export interface AppActions {
   reorderFields(ids: string[]): Promise<void>;
   toggleProv(id: string): void;
   removeField(id: string): Promise<void>;
-  updateField(id: string, key: EditableCatalogueFieldKey, value: string | number | boolean): void;
+  updateField(id: string, key: EditableCatalogueFieldKey, value: string | number | boolean | null): void;
   addVocabSrc(fId: string, vId: string): void;
   removeVocabSrc(fId: string, sId: string): void;
   /** Persist only this catalogue-field row's content edits to disk. */
@@ -169,23 +184,6 @@ export interface AppActions {
   addFilesToSource(sourceId: string, files: FileList | File[]): Promise<void>;
   /** Remove one staged file from a source. */
   removeFileFromSource(sourceId: string, filename: string): Promise<void>;
-  /** Read a staged file's bytes back and save them via a Tauri save dialog. */
-  downloadVocabFile(sourceId: string, filename: string): Promise<void>;
-  /** Toggle whether a detected column feeds the embedding text / AI-facing
-   *  shortlist hint. Marks the source stale if previously synced. */
-  toggleSourceFieldAI(sourceId: string, fieldName: string): void;
-  /** Set (or clear, with `null`) which detected column supplies the term /
-   *  dedup key on next sync. Marks the source stale if previously synced —
-   *  changing this changes what every row's identity is. */
-  setVocabIngestionField(sourceId: string, fieldName: string | null): void;
-  /** Set (or clear, with `null`) which detected column is shown as the
-   *  primary label in the main screen's cataloguing dropdown. Purely
-   *  cosmetic — never marks the source stale. */
-  setVocabLabelField(sourceId: string, fieldName: string | null): void;
-  /** Set (or clear, with `null`) which detected column is shown as a badge
-   *  chip beside the label in the cataloguing dropdown. Purely cosmetic —
-   *  never marks the source stale. */
-  setVocabBadgeField(sourceId: string, fieldName: string | null): void;
   /** Run (or resume) an incremental sync for this source against the active
    *  embedding provider. No-op if there's no active embedding provider or no
    *  files. */
@@ -202,9 +200,6 @@ export interface AppActions {
   /** Delete a vocabulary source entirely: its files, embedded index, and
    *  dangling vocabSource references on catalogue fields. */
   removeVocabSource(id: string): Promise<void>;
-  /** Fetch and cache a source's full term list (for the manual vocab-picker
-   *  dropdown) if not already cached or in flight. No-op otherwise. */
-  ensureVocabTermsLoaded(sourceId: string): Promise<void>;
   toggleVocab(id: string): void;
   /** Update a vocab source's display name directly in the draft (like updateField). */
   updateVocabName(id: string, name: string): void;
@@ -218,10 +213,14 @@ export interface AppActions {
   // settings: vocab retrieval — top-level (not draft-buffered). Persist on change.
   /** Candidates the embedding search returns per vocab field before validation (1–100). */
   setVocabNetCount(n: number): void;
-  /** Final picks per vocab field after validation (≤ net count). */
+  /** Alternates per kind in the review dropdown (≤ net count). */
   setVocabShortlistCount(n: number): void;
-  /** Whether validation runs. */
-  setValidationEnabled(on: boolean): void;
+  /** Assign one column's role in a source's field config (file editor header). */
+  setVocabColumnRole(sourceId: string, fieldName: string, role: VocabColumnRole): void;
+  /** Persist a file's per-file enrichment guidance (metadata only). */
+  setVocabFileGuidance(sourceId: string, filename: string, guidance: string): void;
+  /** Record a file-editor write-through: new size + stale-marked embedding. */
+  vocabFileWritten(sourceId: string, filename: string, sizeBytes: number): void;
 
   // settings: providers — content edits accumulate per card and persist on the
   // card's own Save; structural changes (delete, set-active, reorder) persist
@@ -234,6 +233,7 @@ export interface AppActions {
   setProvThinking(id: string, effort: ThinkingEffort | null): void;
   /** Set this provider's custom auth header name ("" = Bearer); persists on its card Save. */
   setProvAuthHeader(id: string, header: string): void;
+  setProvRequestsPerMinute(id: string, text: string): void;
   /** Set this provider's custom JSON message template; persists on its card Save. */
   setProvBodyTemplate(id: string, body: string): void;
   /** Set this provider's custom body mode (JSON template vs multipart form);
@@ -260,6 +260,13 @@ export interface AppActions {
   setEmbProvF(id: string, k: keyof EmbeddingProvider, e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>): void;
   setEmbProvModel(id: string, model: string): void;
   setEmbProvApiFormat(id: string, format: EmbeddingApiFormat): void;
+  /** Custom format only: the header name carrying the API key ("" = Bearer). */
+  setEmbProvAuthHeader(id: string, header: string): void;
+  setEmbProvRequestsPerMinute(id: string, text: string): void;
+  /** Custom format only: the JSON body for the batched text embed. */
+  setEmbProvTextTemplate(id: string, body: string): void;
+  /** Custom format only: the JSON body for the image embed. */
+  setEmbProvImageTemplate(id: string, body: string): void;
   toggleEmbProvKey(): void;
   testEmbConn(id: string): Promise<void>;
   deleteEmbProv(id: string): Promise<void>;
@@ -282,8 +289,7 @@ export interface AppActions {
   saveArtefactCard(id: string): Promise<void>;
   /** Revert only this artefact-column row's content edits. */
   discardArtefactCard(id: string): void;
-  /** Update the unified system prompt (artefact-analysis persona +
-   *  output-format preamble) in the draft. */
+  /** Update the unified system prompt (artefact-analysis persona) in the draft. */
   updateArtefactAnalysisSystemPromptInstruction(value: string): void;
   /** Persist the unified system prompt to disk. */
   saveArtefactAnalysisSystemPromptInstruction(): Promise<void>;
@@ -296,10 +302,16 @@ export interface AppActions {
    *  confirm, seeds the draft with the default so editing starts from known-good
    *  text, then unlocks. */
   overridePrompt(): Promise<void>;
-
-  // settings: import/export
-  exportSettings(): Promise<void>;
-  importSettings(e: React.ChangeEvent<HTMLInputElement>): Promise<void>;
+  /** Update the partition judge's preamble (Cataloguing Fields tab) in the draft. */
+  updatePartitionSystemPromptInstruction(value: string): void;
+  /** Persist the partition judge's preamble to disk. */
+  savePartitionSystemPromptInstruction(): Promise<void>;
+  /** Revert the partition judge's preamble to its persisted value. */
+  discardPartitionSystemPromptInstruction(): void;
+  /** Gate unlocking the partition prompt behind a warning confirmation. On
+   *  confirm, seeds the draft with the default so editing starts from known-good
+   *  text, then unlocks. */
+  overridePartitionPrompt(): Promise<void>;
 }
 
 type Dispatch = (action: Action) => void;
@@ -374,7 +386,7 @@ export function composeExportTable(
   const afHeaders = exportAf.map((f) => f.name);
   const fieldHeaders = settings.fields.map((f) => f.name);
   const headers = [...afHeaders, ...fieldHeaders];
-  const imageCol = exportAf.find((f) => isImageRoleName(f.name));
+  const imageCol = exportAf.find((f) => f.role === "image");
   const rows = results
     .filter((r) => r.status === "done")
     .map((r) => {
@@ -478,7 +490,7 @@ export function useActions(state: AppState, dispatch: Dispatch, persist: Persist
   /** Map a single draft entry by id (immutably). Used by the per-row edit fns. */
   const mapDraftEntry = useCallback(
     (id: string, fn: (e: ProviderDraftEntry) => ProviderDraftEntry) =>
-      (d: ProviderDraft): ProviderDraft => ({ ...d, providers: d.providers.map((e) => (e.id === id ? fn(e) : e)) }),
+      (d: ProviderDraft): ProviderDraft => ({ ...d, providers: mapById(d.providers, id, fn) }),
     []
   );
 
@@ -491,10 +503,11 @@ export function useActions(state: AppState, dispatch: Dispatch, persist: Persist
     [dispatch]
   );
 
-  /** Map a single embedding-provider draft entry by id. Mirrors mapDraftEntry. */
+  /** Map a single embedding-provider draft entry by id. Same core as
+   *  mapDraftEntry via `mapById`. */
   const mapEmbDraftEntry = useCallback(
-    (id: string, fn: (e: EmbeddingProviderDraft["providers"][number]) => EmbeddingProviderDraft["providers"][number]) =>
-      (d: EmbeddingProviderDraft): EmbeddingProviderDraft => ({ ...d, providers: d.providers.map((e) => (e.id === id ? fn(e) : e)) }),
+    (id: string, fn: (e: EmbeddingProviderDraftEntry) => EmbeddingProviderDraftEntry) =>
+      (d: EmbeddingProviderDraft): EmbeddingProviderDraft => ({ ...d, providers: mapById(d.providers, id, fn) }),
     []
   );
 
@@ -540,7 +553,7 @@ export function useActions(state: AppState, dispatch: Dispatch, persist: Persist
     if (!(await guardLeave())) return;
     dispatch({ type: "SET_SCREEN", screen: "main" });
   }, [guardLeave, dispatch]);
-  const goSettings = useCallback((tab: SettingsTab = "fields") => {
+  const goSettings = useCallback((tab: SettingsTab) => {
     dispatch({ type: "SET_SCREEN", screen: "settings" });
     dispatch({ type: "SET_TAB", tab });
   }, [dispatch]);
@@ -690,7 +703,7 @@ export function useActions(state: AppState, dispatch: Dispatch, persist: Persist
     const start = performance.now();
     try {
       const ai = await catalogueArtefact(prov, state.settings.fields, record, row.imagePath, state.settings, jobId, (p) =>
-        dispatch({ type: "SET_CATALOGUE_PROGRESS", uid: row.uid, step: p.step, total: p.total })
+        dispatch({ type: "SET_CATALOGUE_PROGRESS", uid: row.uid, step: p.step, total: p.total, stage: p.stage, stages: p.stages })
       );
       dispatch({ type: "SET_ROW_STATUS", uid: row.uid, status: "done", ai });
       pushLog({
@@ -700,9 +713,7 @@ export function useActions(state: AppState, dispatch: Dispatch, persist: Persist
         detail: `${Object.keys(ai).length} fields`,
         elapsedMs: Math.round(performance.now() - start),
         verbose: {
-          record: Object.fromEntries(
-            Object.entries(ai).map(([k, v]) => [k, (v || []).filter((s) => s.picked !== false).map((s) => `${s.value}${s.similarity != null ? ` (${Math.round(s.similarity * 100)}%)` : ""}`).join(" · ")])
-          ),
+          record: Object.fromEntries(Object.entries(ai).map(([k, v]) => [k, formatPicks(v)])),
         },
       });
     } catch (e) {
@@ -967,7 +978,7 @@ export function useActions(state: AppState, dispatch: Dispatch, persist: Persist
 
   // --- results interaction ---
   const toggleRow = useCallback((uid: string) => dispatch({ type: "TOGGLE_ROW", uid }), [dispatch]);
-  const setFilter = useCallback((e: React.ChangeEvent<HTMLSelectElement>) => dispatch({ type: "SET_FILTER", filter: e.target.value }), [dispatch]);
+  const setFilter = useCallback((value: string) => dispatch({ type: "SET_FILTER", filter: value }), [dispatch]);
   const setSearch = useCallback((e: React.ChangeEvent<HTMLInputElement>) => dispatch({ type: "SET_SEARCH", search: e.target.value }), [dispatch]);
   // Search column scope (multi-select in the Results column picker). The
   // scope may be emptied; an empty scope returns no matches when searched.
@@ -1107,23 +1118,6 @@ export function useActions(state: AppState, dispatch: Dispatch, persist: Persist
     }
   }, [state, dispatch]);
 
-  const onTriggerClick = useCallback(
-    (key: string) => {
-      if (state.fieldDropdownOpen[key]) {
-        dispatch({ type: "CLOSE_ALL_DD" });
-        return;
-      }
-      dispatch({ type: "OPEN_DD", key });
-      // Outside-click close.
-      const close = () => {
-        dispatch({ type: "CLOSE_ALL_DD" });
-        document.removeEventListener("click", close);
-      };
-      setTimeout(() => document.addEventListener("click", close), 0);
-    },
-    [state.fieldDropdownOpen, dispatch]
-  );
-  const setFieldSearch = useCallback((key: string, val: string) => dispatch({ type: "SET_FIELD_SEARCH", key, value: val }), [dispatch]);
   const toggleFieldValue = useCallback(
     (key: string, value: string, source: "ai" | "vocab" | "manual", listName: string, similarity: number | null, multi: boolean) =>
       dispatch({ type: "TOGGLE_FIELD_VALUE", key, value, source, listName, similarity, multi }),
@@ -1148,16 +1142,13 @@ export function useActions(state: AppState, dispatch: Dispatch, persist: Persist
     // current fields, not this render's snapshot.
     try {
       await patchNow((s) => {
-        const savedById = new Map(s.fields.map((f) => [f.id, f] as const));
-        const reorderedSavedIds = ids.filter((id) => savedById.has(id));
-        if (reorderedSavedIds.length !== s.fields.length) return s;
-        return { ...s, fields: reorderedSavedIds.map((id) => savedById.get(id)!) };
+        const reordered = reorderedById(s.fields, ids);
+        return reordered ? { ...s, fields: reordered } : s;
       });
       // Mirror reorder into draft using draft values, preserving content edits.
       patchDraft((d) => {
-        const draftById = new Map(d.fields.map((f) => [f.id, f] as const));
-        const reorderedDraft = ids.map((id) => draftById.get(id)).filter((f): f is CatalogueField => !!f);
-        return reorderedDraft.length === d.fields.length ? { ...d, fields: reorderedDraft } : d;
+        const reordered = reorderedById(d.fields, ids);
+        return reordered ? { ...d, fields: reordered } : d;
       });
     } catch { console.error("[artefact] reorderFields: save failed"); }
   }, [patchNow, patchDraft]);
@@ -1178,7 +1169,7 @@ export function useActions(state: AppState, dispatch: Dispatch, persist: Persist
       }
     } catch { console.error("[artefact] removeField: save failed"); }
   }, [state.fieldDraft, state.settings, patchNow, patchDraft, confirmDelete]);
-  const updateField = useCallback((id: string, key: EditableCatalogueFieldKey, value: string | number | boolean) => {
+  const updateField = useCallback((id: string, key: EditableCatalogueFieldKey, value: string | number | boolean | null) => {
     patchDraft((d) => ({ ...d, fields: d.fields.map((f) => (f.id === id ? { ...f, [key]: value } : f)) }));
   }, [patchDraft]);
   const addVocabSrc = useCallback((fId: string, vId: string) => {
@@ -1238,24 +1229,22 @@ export function useActions(state: AppState, dispatch: Dispatch, persist: Persist
   // separate "New Field" form. CataloguingFieldsTab scrolls the new row into view.
   const startAddField = useCallback(() => {
     const id = gid();
-    patchDraft((d) => ({ ...d, fields: [...d.fields, { id, name: "", type: "open", layout: "row", prompt: "", vocabSources: [], maxComponents: 1 }] }));
+    patchDraft((d) => ({ ...d, fields: [...d.fields, { id, name: "", type: "open", prompt: "", vocabSources: [], maxComponents: 1, netCount: null, shortlistCount: null }] }));
     dispatch({ type: "TOGGLE_SF", id });
   }, [patchDraft, dispatch]);
 
   // --- settings: vocab ---
   // A source's files/fields/embedding status have real Rust-side disk effects
-  // (staged bytes, a LanceDB table) and persist immediately, mirroring
-  // removeVocabList's old "no banner" structural-change pattern — buffering
-  // them in a draft would let Discard desync the UI from what's already on
-  // disk. Only the Display Name is draft-buffered per card (unchanged from
-  // before). Reorders and deletes also persist immediately.
+  // (staged bytes, a LanceDB table) and persist immediately — buffering them
+  // in a draft would let Discard desync the UI from what's already on disk.
+  // Only the Display Name is draft-buffered per card. Reorders and deletes
+  // also persist immediately.
   //
   // Every mutation below applies its change through a functional PATCH_SETTINGS
   // updater (patch/updateVocabSource) so it composes onto the reducer's
-  // *current* settings. Several of these interleave slow awaits (file staging,
-  // confirm dialogs, flush IPC); rebuilding whole-settings snapshots from the
-  // render-time closure after those awaits clobbered any write that committed
-  // meanwhile — browsed files silently vanished from the card once collapsed.
+  // *current* settings — after a slow await (file staging, confirm dialogs,
+  // flush IPC), a snapshot rebuilt from the render-time closure would clobber
+  // writes that committed meanwhile (patchNow is the enforcement point).
   const startAddVocabSource = useCallback(() => {
     const id = gid();
     patchVocabDraft((d) => ({ ...d, vocabSources: [...d.vocabSources, newVocabSource(id)] }));
@@ -1309,117 +1298,104 @@ export function useActions(state: AppState, dispatch: Dispatch, persist: Persist
     }
   }, [patchNow]);
 
-  const downloadVocabFile = useCallback(async (sourceId: string, filename: string) => {
-    const bytes = await vocabLib.downloadVocabFile(sourceId, filename);
-    try {
-      const target = await save({ defaultPath: filename });
-      if (target) await writeFile(target, bytes);
-    } catch {
-      const a = document.createElement("a");
-      a.href = URL.createObjectURL(new Blob([bytes as BlobPart]));
-      a.download = filename;
-      a.click();
-      URL.revokeObjectURL(a.href);
-    }
-  }, []);
-
-  const toggleSourceFieldAI = useCallback((sourceId: string, fieldName: string) => {
-    // Toggling includeForAI changes embed_text, so a synced index is now stale
-    // regardless of whether the underlying file content changed (see M2 diff-
-    // key nuance: the fields-config version is part of the effective row hash).
-    patch((s) =>
-      updateVocabSource(s, sourceId, (v) => ({
-        ...v,
-        fields: v.fields.map((f) => (f.name === fieldName ? { ...f, includeForAI: !f.includeForAI } : f)),
-        embedding: markStaleIfSynced(v.embedding),
-      }))
-    );
-  }, [patch]);
-
-  const setVocabIngestionField = useCallback((sourceId: string, fieldName: string | null) => {
-    // Changing which column supplies the term changes every row's identity,
-    // so a synced index is stale regardless of whether file bytes changed —
-    // mirrors toggleSourceFieldAI's stale-marking above.
-    patch((s) => updateVocabSource(s, sourceId, (v) => ({ ...v, ingestionField: fieldName, embedding: markStaleIfSynced(v.embedding) })));
-  }, [patch]);
-
-  const setVocabLabelField = useCallback((sourceId: string, fieldName: string | null) => {
-    // Purely cosmetic — never marks the source stale. A column can only be
-    // Label or Badge, not both, so picking it as Label clears it from Badge.
-    patch((s) =>
-      updateVocabSource(s, sourceId, (v) => {
-        const badgeField = fieldName && v.badgeField === fieldName ? null : v.badgeField;
-        return { ...v, labelField: fieldName, badgeField };
-      })
-    );
-  }, [patch]);
-
-  const setVocabBadgeField = useCallback((sourceId: string, fieldName: string | null) => {
-    // Mirror of setVocabLabelField's exclusivity rule.
-    patch((s) =>
-      updateVocabSource(s, sourceId, (v) => {
-        const labelField = fieldName && v.labelField === fieldName ? null : v.labelField;
-        return { ...v, badgeField: fieldName, labelField };
-      })
-    );
-  }, [patch]);
-
-  const ensureVocabTermsLoaded = useCallback(async (sourceId: string) => {
-    if (state.vocabTermCache[sourceId] || state.vocabTermCacheLoading[sourceId]) return;
-    dispatch({ type: "SET_VOCAB_TERMS_LOADING", id: sourceId });
-    try {
-      const terms = await vocabLib.listVocabTerms(sourceId);
-      dispatch({ type: "SET_VOCAB_TERMS", id: sourceId, terms });
-    } catch (e) {
-      console.error("[artefact] ensureVocabTermsLoaded failed:", e);
-      dispatch({ type: "SET_VOCAB_TERMS", id: sourceId, terms: [] });
-    }
-  }, [state.vocabTermCache, state.vocabTermCacheLoading, dispatch]);
-
-  // Warm the term cache for every already-synced source once persisted
-  // settings have loaded, so the manual vocab-picker dropdown has its full
-  // list ready without waiting for a first dropdown-open fetch.
-  useEffect(() => {
-    if (!state.loaded) return;
-    for (const v of state.settings.vocabSources) {
-      if (v.embedding.status === "synced") void ensureVocabTermsLoaded(v.id);
-    }
-  }, [state.loaded, state.settings.vocabSources, ensureVocabTermsLoaded]);
+  /** Assign one column's role in a source's field config. Term/Enrich feed
+   *  the embedding, so changing them stales a synced index; Label is
+   *  display-only and doesn't. Term is exclusive — picking it on a second
+   *  column demotes the previous term column to off. */
+  const setVocabColumnRole = useCallback(
+    (sourceId: string, fieldName: string, role: VocabColumnRole) => {
+      patch((s) =>
+        updateVocabSource(s, sourceId, (v) => {
+          // A file's headers can name a column the union config doesn't know
+          // yet (hand-edited files aside, this is rare) — assign on the spot.
+          const fields = v.fields.some((f) => f.name === fieldName)
+            ? v.fields.map((f) => {
+                if (f.name === fieldName) return { ...f, role };
+                if (role === "term" && f.role === "term" && f.name !== fieldName) return { ...f, role: "off" as const };
+                return f;
+              })
+            : [...v.fields, { name: fieldName, role }];
+          const changed = v.fields.some((f) => {
+            const next = fields.find((n) => n.name === f.name);
+            return !!next && roleAffectsRetrieval(next.role) !== roleAffectsRetrieval(f.role);
+          });
+          return { ...v, fields, embedding: changed ? markStaleIfSynced(v.embedding) : v.embedding };
+        }),
+      );
+    },
+    [patch],
+  );
+  /** Persist a file editor's per-file enrichment guidance (metadata only — it
+   *  never affects embeddings, so no stale marking). */
+  const setVocabFileGuidance = useCallback(
+    (sourceId: string, filename: string, guidance: string) => {
+      patch((s) =>
+        updateVocabSource(s, sourceId, (v) => ({
+          ...v,
+          files: v.files.map((f) => (f.filename === filename ? { ...f, enrichmentGuidance: guidance } : f)),
+        })),
+      );
+    },
+    [patch],
+  );
+  /** Record a file editor write-through: the staged file's size changed and
+   *  its content may differ from the embedded index — stale a synced status. */
+  const vocabFileWritten = useCallback(
+    (sourceId: string, filename: string, sizeBytes: number) => {
+      patch((s) =>
+        updateVocabSource(s, sourceId, (v) => ({
+          ...v,
+          files: v.files.map((f) => (f.filename === filename ? { ...f, sizeBytes } : f)),
+          embedding: markStaleIfSynced(v.embedding),
+        })),
+      );
+    },
+    [patch],
+  );
 
   // A settings.json moved from another install can claim "synced" for vector
-  // tables that live beside the old binary. Ask Rust which of those tables
-  // are missing on this machine and land the sources as stale — the badge
-  // stops claiming "Up to date" and the catalogue pre-flight blocks until the
-  // source re-syncs. Runs once per load against reducer-current settings
-  // (getState), so it can't act on a stale render snapshot.
+  // tables that live beside the old binary, and a sync whose completion write
+  // was lost (app closed mid-pass or as it finished) strands "syncing" — see
+  // reconcileEmbedding. Ask Rust which tables are missing on this machine and
+  // downgrade only the claims the tables can't back. Must run exactly once per
+  // load (the ref guard; getState's identity changes every render) and against
+  // reducer-current settings, so it can't act on a stale render snapshot or
+  // clobber an in-flight sync's status writes.
+  const vocabReconciled = useRef(false);
   useEffect(() => {
-    if (!state.loaded) return;
+    if (!state.loaded || vocabReconciled.current) return;
+    vocabReconciled.current = true;
     void (async () => {
       const ids = getState()
-        .settings.vocabSources.filter((v) => v.embedding.status === "synced")
+        .settings.vocabSources.filter((v) => v.embedding.status === "synced" || v.embedding.status === "syncing")
         .map((v) => v.id);
       if (!ids.length) return;
       try {
-        const missing = await vocabLib.vocabMissingTables(ids);
-        for (const id of missing) {
-          await patchNow((s) =>
-            updateVocabSource(s, id, (v) => ({ ...v, embedding: markStaleIfSynced(v.embedding) }))
-          );
+        const missing = new Set(await vocabLib.vocabMissingTables(ids));
+        for (const v of getState().settings.vocabSources) {
+          if (!ids.includes(v.id)) continue;
+          const embedding = reconcileEmbedding(v.embedding, !missing.has(v.id));
+          if (embedding !== v.embedding) {
+            await patchNow((s) => updateVocabSource(s, v.id, (s2) => ({ ...s2, embedding })));
+          }
         }
       } catch (e) {
         // Best-effort: a failed reconciliation leaves the persisted claims
         // alone rather than blocking startup (the sync-time guard still holds).
+        // Reset the guard so a later load attempt can retry it.
+        vocabReconciled.current = false;
         console.error("[artefact] vocab table reconciliation failed:", e);
       }
     })();
   }, [state.loaded, getState, patchNow]);
 
   // The same moved-settings.json also carries connStatus "ok" whose API keys
-  // didn't come along — keys live in the OS keychain, which doesn't migrate.
-  // The Test Connection button itself refuses a keyless provider, so those
-  // claims are dead on arrival: degrade them to "err" once at startup. The
-  // helper returns the same array references on healthy installs and the
-  // patch skips the write entirely, so this is a no-op after the first run.
+  // didn't come along — keys live in the .env file beside the binary and
+  // don't travel with a shared settings.json. The Test Connection button
+  // itself refuses a keyless provider, so those claims are dead on arrival:
+  // degrade them to "err" once at startup. The helper returns the same array
+  // references on healthy installs and the patch skips the write entirely, so
+  // this is a no-op after the first run.
   useEffect(() => {
     if (!state.loaded) return;
     void patchNow((s) => {
@@ -1457,7 +1433,11 @@ export function useActions(state: AppState, dispatch: Dispatch, persist: Persist
     try {
       // expectedFiles is the sync-start snapshot: files added mid-pass aren't
       // expected, so their absence can't fail the sync (mirrors the tally below).
-      const result = await vocabLib.syncVocabSource(sourceId, provider, source.fields, source.ingestionField, rebuild, source.files.map((f) => f.filename), (ev) => {
+      const result = await vocabLib.syncVocabSource(sourceId, provider, toRustSyncFields(source), termFieldName(source), rebuild, source.files.map((f) => f.filename), (ev) => {
+        if (ev.status === "waiting") {
+          dispatch({ type: "SET_VOCAB_SYNC_WAIT", id: sourceId, retryInSecs: ev.retryInSecs ?? 0 });
+          return;
+        }
         dispatch({ type: "SET_VOCAB_SYNC_PROGRESS", id: sourceId, rowsDone: ev.rowsDone, rowsTotal: ev.rowsTotal, fileProgress: ev.fileProgress });
       });
       await patchNow((s) =>
@@ -1466,34 +1446,28 @@ export function useActions(state: AppState, dispatch: Dispatch, persist: Persist
           // have no entry in the result and simply weren't part of this pass.
           const files = v.files.map((f) => {
             const rowCountLast = result.fileRowCounts[f.filename];
-            const rowCountSyncedLast = result.fileSyncedCounts[f.filename];
-            return { ...f, ...(rowCountLast !== undefined && { rowCountLast }), ...(rowCountSyncedLast !== undefined && { rowCountSyncedLast }) };
+            return { ...f, ...(rowCountLast !== undefined && { rowCountLast }) };
           });
           const synced = {
             status: "synced" as const, providerId: provider.id, model: provider.model,
             lastSyncedAt: new Date().toISOString(), rowsEmbedded: result.totalRows, lastError: null,
           };
           // If the sync-relevant inputs drifted mid-pass (a file added or
-          // removed, the ingestion column or an includeForAI flag flipped),
-          // this embed doesn't describe the source as it now stands — land
-          // stale so the badge doesn't claim "Up to date" over rows that were
-          // never embedded.
+          // removed, a term/enrich role flipped, or the file editor wrote
+          // through), this embed doesn't describe the source as it now
+          // stands — land stale so the badge doesn't claim "Up to date" over
+          // rows that were never embedded.
           const embedding = syncInputsChanged(source, v) ? { ...synced, status: "stale" as const } : synced;
           return { ...v, files, embedding };
         })
       );
       pushLog({ status: "ok", label: "Vocabulary source synced", detail: `${source.name || "Untitled source"} · ${result.rowsEmbedded} embedded, ${result.rowsReused} reused, ${result.rowsDeleted} removed` });
-      // Refresh the cached full term list immediately so the dropdown
-      // reflects the newly-synced content rather than waiting for next open.
-      try {
-        const terms = await vocabLib.listVocabTerms(sourceId);
-        dispatch({ type: "SET_VOCAB_TERMS", id: sourceId, terms });
-      } catch (e) {
-        console.error("[artefact] post-sync listVocabTerms failed:", e);
-      }
     } catch (e) {
       const message = String((e as Error)?.message || e);
-      await markStatus({ ...source.embedding, status: "error", lastError: message });
+      // Keep the model/provider this attempt recorded: restoring the pre-sync
+      // ones would make the retry look like a model switch and drop the rows
+      // this attempt already saved (see `rebuild` above).
+      await markStatus({ ...source.embedding, status: "error", providerId: provider.id, model: provider.model, lastError: message });
       pushLog({ status: "fail", label: "Vocabulary sync failed", detail: source.name || "Untitled source", verbose: { error: message } });
     } finally {
       dispatch({ type: "CLEAR_VOCAB_SYNC_PROGRESS", id: sourceId });
@@ -1536,7 +1510,6 @@ export function useActions(state: AppState, dispatch: Dispatch, persist: Persist
     } catch {
       console.error("[artefact] flushVocabSource: save failed");
     }
-    dispatch({ type: "CLEAR_VOCAB_TERMS", id: sourceId });
   }, [state.settings, patchNow, dispatch, confirmDelete]);
 
   const flushAllVocab = useCallback(async () => {
@@ -1552,7 +1525,6 @@ export function useActions(state: AppState, dispatch: Dispatch, persist: Persist
     } catch {
       console.error("[artefact] flushAllVocab: save failed");
     }
-    dispatch({ type: "CLEAR_ALL_VOCAB_TERMS" });
   }, [patchNow, dispatch, confirmDelete]);
 
   const removeVocabSource = useCallback(async (id: string) => {
@@ -1575,7 +1547,6 @@ export function useActions(state: AppState, dispatch: Dispatch, persist: Persist
         patchVocabDraft((d) => ({ ...d, vocabSources: d.vocabSources.filter((v) => v.id !== id) }));
       }
       dispatch({ type: "PATCH_FIELD_DRAFT", patch: (d) => ({ ...d, fields: d.fields.map((f) => ({ ...f, vocabSources: f.vocabSources.filter((sid) => sid !== id) })) }) });
-      dispatch({ type: "CLEAR_VOCAB_TERMS", id });
     } catch {
       console.error("[artefact] removeVocabSource: save failed");
     }
@@ -1593,9 +1564,8 @@ export function useActions(state: AppState, dispatch: Dispatch, persist: Persist
       await patchNow((s) => withReorderedVocabSources(s, ids));
       // Mirror reorder into draft using draft values, preserving pending renames.
       patchVocabDraft((d) => {
-        const draftById = new Map(d.vocabSources.map((v) => [v.id, v] as const));
-        const reorderedDraft = ids.map((id) => draftById.get(id)).filter((v): v is (typeof d.vocabSources)[number] => !!v);
-        return reorderedDraft.length === d.vocabSources.length ? { ...d, vocabSources: reorderedDraft } : d;
+        const reorderedDraft = reorderedById(d.vocabSources, ids);
+        return reorderedDraft ? { ...d, vocabSources: reorderedDraft } : d;
       });
     } catch { console.error("[artefact] reorderVocab: save failed"); }
   }, [state.settings.vocabSources, patchNow, patchVocabDraft]);
@@ -1649,9 +1619,6 @@ export function useActions(state: AppState, dispatch: Dispatch, persist: Persist
   const setVocabShortlistCount = useCallback((n: number) => {
     patch((s) => ({ ...s, vocabShortlistCount: Math.max(1, Math.min(s.vocabNetCount, Math.round(n) || 1)) }));
   }, [patch]);
-  const setValidationEnabled = useCallback((on: boolean) => {
-    patch((s) => ({ ...s, validationEnabled: on }));
-  }, [patch]);
 
   // --- settings: providers ---
   // Per-card content edits accumulate in `providerDraft` and persist on the
@@ -1665,7 +1632,7 @@ export function useActions(state: AppState, dispatch: Dispatch, persist: Persist
     patchProvDraft((d) => ({
       ...d,
       // Append an empty standard entry; the user fills it in, then Test → pick model.
-      providers: [...d.providers, { id, name: "", baseUrl: "", apiKey: "", model: "", apiFormat: "openai", modelOptions: [], connStatus: "untested", thinking: null, authHeader: "", bodyTemplate: "", bodyKind: "json", formFields: [] }],
+      providers: [...d.providers, blankProviderEntry(id)],
     }));
     dispatch({ type: "TOGGLE_PROV", id });
   }, [patchProvDraft, dispatch]);
@@ -1729,6 +1696,12 @@ export function useActions(state: AppState, dispatch: Dispatch, persist: Persist
     patchProvDraft(mapDraftEntry(id, (entry) => ({ ...entry, authHeader: header })));
   }, [patchProvDraft, mapDraftEntry, dispatch]);
 
+  const setProvRequestsPerMinute = useCallback((id: string, text: string) => {
+    dispatch({ type: "SET_PROV_CARD_STATUS", id, status: null });
+    dispatch({ type: "SET_PROV_CARD_ERROR", id, error: null });
+    patchProvDraft(mapDraftEntry(id, (entry) => ({ ...entry, requestsPerMinute: text })));
+  }, [patchProvDraft, mapDraftEntry, dispatch]);
+
   const setProvBodyTemplate = useCallback((id: string, body: string) => {
     dispatch({ type: "SET_PROV_CARD_STATUS", id, status: null });
     dispatch({ type: "SET_PROV_CARD_ERROR", id, error: null });
@@ -1774,6 +1747,13 @@ export function useActions(state: AppState, dispatch: Dispatch, persist: Persist
       patchProvDraft(mapDraftEntry(id, (entry2) => ({ ...entry2, connStatus: "err" })));
       return;
     }
+    // Same rule the Rust gate enforces per request — state it before the call.
+    const urlProblem = baseUrlProblem(baseUrl);
+    if (urlProblem) {
+      dispatch({ type: "SET_PROV_STATUS", id, test: "err", error: urlProblem });
+      patchProvDraft(mapDraftEntry(id, (entry2) => ({ ...entry2, connStatus: "err" })));
+      return;
+    }
     dispatch({ type: "SET_PROV_STATUS", id, test: "testing" });
     try {
       const res = await testConnection({ id: "", name, baseUrl, apiKey, model, apiFormat });
@@ -1804,10 +1784,13 @@ export function useActions(state: AppState, dispatch: Dispatch, persist: Persist
     if (!entry) return;
     // Validate just this entry — a missing name/url/key blocks its own Save
     // without affecting other cards. Surface the specific reason via the
-    // card's status so the failure isn't a vague "Not saved".
+    // card's status so the failure isn't a vague "Not saved". The base-URL
+    // rule mirrors the Rust gate, which enforces it again per request.
+    const urlProblem = entry.baseUrl.trim() ? baseUrlProblem(entry.baseUrl) : null;
     let validationError: string | null = null;
     if (!entry.name.trim()) validationError = "Needs a name";
     else if (!entry.baseUrl.trim()) validationError = "Needs a base URL";
+    else if (urlProblem) validationError = urlProblem;
     else if (!entry.apiKey.trim()) validationError = "Needs an API key";
     // The custom format POSTs the user-authored body. JSON mode: it must
     // exist, parse as JSON, and carry the prompt token. Multipart mode: every
@@ -1841,16 +1824,7 @@ export function useActions(state: AppState, dispatch: Dispatch, persist: Persist
     // (not a render snapshot) and flushed: "Set Active" may land mid-await,
     // and both writes must compose rather than overwrite (mirrors the vocab
     // side's patch+flush pattern).
-    const persistedEntry: Provider = {
-      id: entry.id, name: entry.name, baseUrl: entry.baseUrl, apiKey: entry.apiKey,
-      model: entry.model, apiFormat: entry.apiFormat, modelOptions: entry.modelOptions,
-      connStatus: entry.connStatus, thinking: entry.thinking ?? undefined,
-      authHeader: entry.authHeader || undefined, bodyTemplate: entry.bodyTemplate || undefined,
-      // Multipart-only keys persist only in multipart mode so a switch back
-      // to JSON leaves no stale form behind.
-      bodyKind: entry.bodyKind === "multipart" ? "multipart" : undefined,
-      formFields: entry.bodyKind === "multipart" && entry.formFields.length ? entry.formFields.map((f) => ({ ...f })) : undefined,
-    };
+    const persistedEntry = providerFromDraft(entry);
     try {
       await patchNow((s) => ({
         ...s,
@@ -1880,9 +1854,7 @@ export function useActions(state: AppState, dispatch: Dispatch, persist: Persist
     if (!saved) {
       dispatch({
         type: "PATCH_PROVIDER_DRAFT",
-        patch: mapDraftEntry(id, () => ({
-          id, name: "", baseUrl: "", apiKey: "", model: "", apiFormat: "openai", modelOptions: [], connStatus: "untested", thinking: null, authHeader: "", bodyTemplate: "", bodyKind: "json", formFields: [],
-        })),
+        patch: mapDraftEntry(id, () => blankProviderEntry(id)),
       });
       return;
     }
@@ -1892,17 +1864,7 @@ export function useActions(state: AppState, dispatch: Dispatch, persist: Persist
       type: "PATCH_PROVIDER_DRAFT",
       patch: (d) => ({
         ...d,
-        providers: d.providers.map((e) => (e.id === id ? {
-          id: saved.id, name: saved.name, baseUrl: saved.baseUrl, apiKey: saved.apiKey,
-          model: saved.model, apiFormat: saved.apiFormat ?? "openai",
-          modelOptions: [...(saved.modelOptions ?? [])],
-          connStatus: saved.connStatus ?? "untested",
-          thinking: saved.thinking ?? null,
-          authHeader: saved.authHeader ?? "",
-          bodyTemplate: saved.bodyTemplate ?? "",
-          bodyKind: saved.bodyKind ?? "json",
-          formFields: (saved.formFields ?? []).map((f) => ({ ...f })),
-        } : e)),
+        providers: d.providers.map((e) => (e.id === id ? providerDraftEntry(saved) : e)),
       }),
     });
   }, [state.providerDraft, state.settings.providers, mapDraftEntry, dispatch]);
@@ -1966,16 +1928,13 @@ export function useActions(state: AppState, dispatch: Dispatch, persist: Persist
     // current providers, not this render's snapshot.
     try {
       await patchNow((s) => {
-        const savedById = new Map(s.providers.map((p) => [p.id, p] as const));
-        const reorderedSavedIds = ids.filter((id) => savedById.has(id));
-        if (reorderedSavedIds.length !== s.providers.length) return s;
-        return { ...s, providers: reorderedSavedIds.map((id) => savedById.get(id)!) };
+        const reordered = reorderedById(s.providers, ids);
+        return reordered ? { ...s, providers: reordered } : s;
       });
       // Mirror reorder into draft using draft values, preserving content edits.
       patchProvDraft((d) => {
-        const draftById = new Map(d.providers.map((p) => [p.id, p] as const));
-        const reorderedDraft = ids.map((id) => draftById.get(id)).filter((p): p is (typeof d.providers)[number] => !!p);
-        return reorderedDraft.length === d.providers.length ? { ...d, providers: reorderedDraft } : d;
+        const reordered = reorderedById(d.providers, ids);
+        return reordered ? { ...d, providers: reordered } : d;
       });
     } catch { console.error("[artefact] reorderProv: save failed"); }
   }, [patchNow, patchProvDraft]);
@@ -1989,7 +1948,7 @@ export function useActions(state: AppState, dispatch: Dispatch, persist: Persist
     const id = gid();
     patchEmbProvDraft((d) => ({
       ...d,
-      providers: [...d.providers, { id, name: "", baseUrl: "", apiKey: "", model: "", apiFormat: "openai", modelOptions: [], imageInputModels: null, connStatus: "untested" }],
+      providers: [...d.providers, blankEmbeddingProviderEntry(id)],
     }));
     dispatch({ type: "TOGGLE_EMB_PROV", id });
   }, [patchEmbProvDraft, dispatch]);
@@ -2015,7 +1974,15 @@ export function useActions(state: AppState, dispatch: Dispatch, persist: Persist
   const setEmbProvApiFormat = useCallback((id: string, format: EmbeddingApiFormat) => {
     dispatch({ type: "SET_EMB_PROV_CARD_STATUS", id, status: null });
     dispatch({ type: "SET_EMB_PROV_CARD_ERROR", id, error: null });
-    patchEmbProvDraft(mapEmbDraftEntry(id, (entry) => ({ ...entry, apiFormat: format, connStatus: "untested" })));
+    patchEmbProvDraft(mapEmbDraftEntry(id, (entry) => ({
+      ...entry,
+      apiFormat: format,
+      connStatus: "untested",
+      // A card switching to custom starts from the baseline bodies unless the
+      // user already typed its own (mirrors the chat provider's message format).
+      textTemplate: format === "custom" && !entry.textTemplate.trim() ? CUSTOM_EMBEDDING_TEXT_DEFAULT : entry.textTemplate,
+      imageTemplate: format === "custom" && !entry.imageTemplate.trim() ? CUSTOM_EMBEDDING_IMAGE_DEFAULT : entry.imageTemplate,
+    })));
     dispatch({ type: "CLEAR_EMB_PROV_STATUS", id });
   }, [patchEmbProvDraft, mapEmbDraftEntry, dispatch]);
 
@@ -2025,6 +1992,17 @@ export function useActions(state: AppState, dispatch: Dispatch, persist: Persist
     patchEmbProvDraft(mapEmbDraftEntry(id, (entry) => ({ ...entry, model })));
   }, [patchEmbProvDraft, mapEmbDraftEntry, dispatch]);
 
+  // Custom-format fields share one typed edit: every edit clears the card's
+  // status, since it no longer describes the edited provider.
+  const setEmbProvCustomField = useCallback((id: string, patch: Partial<Pick<EmbeddingProviderDraftEntry, "authHeader" | "requestsPerMinute" | "textTemplate" | "imageTemplate">>) => {
+    dispatch({ type: "SET_EMB_PROV_CARD_STATUS", id, status: null });
+    dispatch({ type: "SET_EMB_PROV_CARD_ERROR", id, error: null });
+    patchEmbProvDraft(mapEmbDraftEntry(id, (entry) => ({ ...entry, ...patch })));
+  }, [patchEmbProvDraft, mapEmbDraftEntry, dispatch]);
+  const setEmbProvRequestsPerMinute = useCallback((id: string, text: string) => setEmbProvCustomField(id, { requestsPerMinute: text }), [setEmbProvCustomField]);
+  const setEmbProvAuthHeader = useCallback((id: string, header: string) => setEmbProvCustomField(id, { authHeader: header }), [setEmbProvCustomField]);
+  const setEmbProvTextTemplate = useCallback((id: string, body: string) => setEmbProvCustomField(id, { textTemplate: body }), [setEmbProvCustomField]);
+  const setEmbProvImageTemplate = useCallback((id: string, body: string) => setEmbProvCustomField(id, { imageTemplate: body }), [setEmbProvCustomField]);
 
   const toggleEmbProvKey = useCallback(() => dispatch({ type: "SET_SHOW_EMB_PROV_KEY", show: !state.showEmbProvKey }), [state.showEmbProvKey, dispatch]);
 
@@ -2032,24 +2010,27 @@ export function useActions(state: AppState, dispatch: Dispatch, persist: Persist
     const live = state.embProviderDraft ?? embeddingProviderDraftFromSettings(state.settings);
     const entry = live.providers.find((e) => e.id === id);
     if (!entry) return;
-    const { name, baseUrl, apiKey, model, apiFormat } = entry;
+    const { baseUrl, apiKey } = entry;
     if (!baseUrl || !apiKey) {
       dispatch({ type: "SET_EMB_PROV_STATUS", id, test: "err", error: "Needs a base URL and an API key" });
       patchEmbProvDraft(mapEmbDraftEntry(id, (entry2) => ({ ...entry2, connStatus: "err" })));
       return;
     }
+    // Same rule the Rust gate enforces per request — state it before the call.
+    const urlProblem = baseUrlProblem(baseUrl);
+    if (urlProblem) {
+      dispatch({ type: "SET_EMB_PROV_STATUS", id, test: "err", error: urlProblem });
+      patchEmbProvDraft(mapEmbDraftEntry(id, (entry2) => ({ ...entry2, connStatus: "err" })));
+      return;
+    }
     dispatch({ type: "SET_EMB_PROV_STATUS", id, test: "testing" });
     try {
-      const res = await testEmbeddingConnection({ id: "", name, baseUrl, apiKey, model, apiFormat });
-      const nextModel = res.models.includes(model) ? model : "";
-      patchEmbProvDraft(mapEmbDraftEntry(id, (entry2) => ({
-        ...entry2,
-        model: nextModel,
-        modelOptions: res.models,
-        imageInputModels: res.image_input ?? null,
-        connStatus: "ok",
-      })));
-      dispatch({ type: "SET_EMB_PROV_STATUS", id, test: "ok" });
+      const res = await testEmbeddingConnection(embeddingProviderFromDraft(entry));
+      // The list is applied whenever the provider served one — including when
+      // the selected model failed its check, so the picker can be refreshed
+      // from it and a working model picked.
+      patchEmbProvDraft(mapEmbDraftEntry(id, (entry2) => ({ ...entry2, ...applyEmbeddingConnectionTest(entry2, res) })));
+      dispatch({ type: "SET_EMB_PROV_STATUS", id, test: res.error ? "err" : "ok", error: res.error });
     } catch (e) {
       console.error("[artefact] test embedding connection failed", e);
       patchEmbProvDraft(mapEmbDraftEntry(id, (entry2) => ({ ...entry2, connStatus: "err" })));
@@ -2062,10 +2043,16 @@ export function useActions(state: AppState, dispatch: Dispatch, persist: Persist
     if (!draft) return;
     const entry = draft.providers.find((e) => e.id === id);
     if (!entry) return;
+    const urlProblem = entry.baseUrl.trim() ? baseUrlProblem(entry.baseUrl) : null;
     let validationError: string | null = null;
     if (!entry.name.trim()) validationError = "Needs a name";
     else if (!entry.baseUrl.trim()) validationError = "Needs a base URL";
+    else if (urlProblem) validationError = urlProblem;
     else if (!entry.apiKey.trim()) validationError = "Needs an API key";
+    // A custom provider is typed, not picked: the model feeds `{{model}}` and
+    // marks vocabulary syncs stale, and Rust builds each call from the bodies.
+    else if (entry.apiFormat === "custom" && !entry.model.trim()) validationError = "Needs a model";
+    else if (entry.apiFormat === "custom") validationError = embeddingTemplateError("text", entry.textTemplate) ?? embeddingTemplateError("image", entry.imageTemplate);
     if (validationError) {
       dispatch({ type: "SET_EMB_PROV_CARD_ERROR", id, error: validationError });
       dispatch({ type: "SET_EMB_PROV_CARD_STATUS", id, status: "err" });
@@ -2076,12 +2063,7 @@ export function useActions(state: AppState, dispatch: Dispatch, persist: Persist
     // Upsert this card's entry, computed from the reducer's LATEST settings and
     // flushed — "Set Active" may land mid-await, and both writes must compose
     // rather than overwrite (mirrors saveProvCard / the vocab side).
-    const persistedEntry: EmbeddingProvider = {
-      id: entry.id, name: entry.name, baseUrl: entry.baseUrl, apiKey: entry.apiKey,
-      model: entry.model, apiFormat: entry.apiFormat,
-      modelOptions: entry.modelOptions, imageInputModels: entry.imageInputModels ?? undefined,
-      connStatus: entry.connStatus,
-    };
+    const persistedEntry = embeddingProviderFromDraft(entry);
     try {
       await patchNow((s) => ({
         ...s,
@@ -2106,9 +2088,7 @@ export function useActions(state: AppState, dispatch: Dispatch, persist: Persist
     if (!saved) {
       dispatch({
         type: "PATCH_EMB_PROVIDER_DRAFT",
-        patch: mapEmbDraftEntry(id, () => ({
-          id, name: "", baseUrl: "", apiKey: "", model: "", apiFormat: "openai", modelOptions: [], imageInputModels: null, connStatus: "untested",
-        })),
+        patch: mapEmbDraftEntry(id, () => blankEmbeddingProviderEntry(id)),
       });
       return;
     }
@@ -2116,13 +2096,7 @@ export function useActions(state: AppState, dispatch: Dispatch, persist: Persist
       type: "PATCH_EMB_PROVIDER_DRAFT",
       patch: (d) => ({
         ...d,
-        providers: d.providers.map((e) => (e.id === id ? {
-          id: saved.id, name: saved.name, baseUrl: saved.baseUrl, apiKey: saved.apiKey,
-          model: saved.model, apiFormat: saved.apiFormat ?? "openai",
-          modelOptions: [...(saved.modelOptions ?? [])],
-          imageInputModels: saved.imageInputModels ? [...saved.imageInputModels] : null,
-          connStatus: saved.connStatus ?? "untested",
-        } : e)),
+        providers: d.providers.map((e) => (e.id === id ? embeddingProviderDraftEntry(saved) : e)),
       }),
     });
   }, [state.embProviderDraft, state.settings.embeddingProviders, mapEmbDraftEntry, dispatch]);
@@ -2180,16 +2154,13 @@ export function useActions(state: AppState, dispatch: Dispatch, persist: Persist
     // current embedding providers, not this render's snapshot.
     try {
       await patchNow((s) => {
-        const savedById = new Map(s.embeddingProviders.map((p) => [p.id, p] as const));
-        const reorderedSavedIds = ids.filter((id) => savedById.has(id));
-        if (reorderedSavedIds.length !== s.embeddingProviders.length) return s;
-        return { ...s, embeddingProviders: reorderedSavedIds.map((id) => savedById.get(id)!) };
+        const reordered = reorderedById(s.embeddingProviders, ids);
+        return reordered ? { ...s, embeddingProviders: reordered } : s;
       });
       // Mirror reorder into draft using draft values, preserving content edits.
       patchEmbProvDraft((d) => {
-        const draftById = new Map(d.providers.map((p) => [p.id, p] as const));
-        const reorderedDraft = ids.map((id) => draftById.get(id)).filter((p): p is (typeof d.providers)[number] => !!p);
-        return reorderedDraft.length === d.providers.length ? { ...d, providers: reorderedDraft } : d;
+        const reordered = reorderedById(d.providers, ids);
+        return reordered ? { ...d, providers: reordered } : d;
       });
     } catch { console.error("[artefact] reorderEmbProv: save failed"); }
   }, [patchNow, patchEmbProvDraft]);
@@ -2205,17 +2176,14 @@ export function useActions(state: AppState, dispatch: Dispatch, persist: Persist
     // current columns, not this render's snapshot.
     try {
       await patchNow((s) => {
-        const savedById = new Map((s.artefactFields || _DEF_AF).map((f) => [f.id, f] as const));
-        const reorderedSavedIds = ids.filter((id) => savedById.has(id));
-        const savedFields = s.artefactFields || _DEF_AF;
-        if (reorderedSavedIds.length !== savedFields.length) return s;
-        return { ...s, artefactFields: reorderedSavedIds.map((id) => savedById.get(id)!) };
+        const base = s.artefactFields || _DEF_AF;
+        const reordered = reorderedById(base, ids);
+        return reordered ? { ...s, artefactFields: reordered } : s;
       });
       // Mirror reorder into draft using draft values, preserving content edits.
       patchArtefactDraft((d) => {
-        const draftById = new Map(d.artefactFields.map((f) => [f.id, f] as const));
-        const reorderedDraft = ids.map((id) => draftById.get(id)).filter((f): f is ArtefactField => !!f);
-        return reorderedDraft.length === d.artefactFields.length ? { ...d, artefactFields: reorderedDraft } : d;
+        const reordered = reorderedById(d.artefactFields, ids);
+        return reordered ? { ...d, artefactFields: reordered } : d;
       });
     } catch { console.error("[artefact] reorderAF: save failed"); }
   }, [patchNow, patchArtefactDraft]);
@@ -2233,7 +2201,11 @@ export function useActions(state: AppState, dispatch: Dispatch, persist: Persist
   }, [patchArtefactDraft]);
   const removeAF = useCallback(async (id: string) => {
     const live = state.artefactDraft ?? artefactDraftFromSettings(state.settings);
-    const label = live.artefactFields.find((f) => f.id === id)?.name || "this column";
+    const target = live.artefactFields.find((f) => f.id === id);
+    // Guard, not just hidden UI: the image column cannot be deleted (it is a
+    // mandatory pipeline input), whatever path reaches here.
+    if (target?.role === "image") return;
+    const label = target?.name || "this column";
     const ok = await confirmDelete({
       title: "Delete column?",
       message: `Delete "${label}"? This immediately removes the column.`,
@@ -2250,7 +2222,7 @@ export function useActions(state: AppState, dispatch: Dispatch, persist: Persist
   }, [state.artefactDraft, state.settings, patchNow, patchArtefactDraft, confirmDelete]);
   const startAddAF = useCallback(() => {
     const id = gid();
-    patchArtefactDraft((d) => ({ ...d, artefactFields: [...d.artefactFields, { id, name: "", description: "", prompt: "", includeForAI: true, includeInExport: true, useColumnLetter: false, column: "" }] }));
+    patchArtefactDraft((d) => ({ ...d, artefactFields: [...d.artefactFields, { id, name: "", role: "value", description: "", prompt: "", includeForAI: true, includeInExport: true, useColumnLetter: false, column: "" }] }));
     dispatch({ type: "TOGGLE_AF", id });
   }, [patchArtefactDraft, dispatch]);
 
@@ -2265,16 +2237,16 @@ export function useActions(state: AppState, dispatch: Dispatch, persist: Persist
     dispatch({ type: "SET_ARTEFACT_CARD_STATUS", id, status: "saving" });
     try {
       // Upsert: replace if the column still persists, else append (a newly
-      // added column isn't in settings yet). Coalesce optional keys to "" so a
-      // missing key never survives into persisted settings. Judged against
-      // reducer-current columns so the Save composes with any write that
-      // landed while the card was being edited.
-      const normalize = (f: ArtefactField) => ({ ...f, description: f.description ?? "", prompt: f.prompt ?? "", useColumnLetter: f.useColumnLetter ?? false, column: f.column ?? "" });
+      // added column isn't in settings yet). Coalesce optional keys to their
+      // defaults (normalizeArtefactField) so a missing key never survives
+      // into persisted settings. Judged against reducer-current columns so
+      // the Save composes with any write that landed while the card was
+      // being edited.
       await patchNow((s) => {
         const base = s.artefactFields || _DEF_AF;
         const artefactFields = base.some((f) => f.id === id)
-          ? base.map((f) => (f.id === id ? normalize({ ...card }) : f))
-          : [...base, normalize({ ...card })];
+          ? base.map((f) => (f.id === id ? normalizeArtefactField({ ...card }) : f))
+          : [...base, normalizeArtefactField({ ...card })];
         return { ...s, artefactFields };
       });
       dispatch({ type: "PATCH_ARTEFACT_DRAFT", patch: (d) => ({ ...d, artefactFields: d.artefactFields.map((f) => (f.id === id ? { ...card } : f)) }) });
@@ -2294,7 +2266,7 @@ export function useActions(state: AppState, dispatch: Dispatch, persist: Persist
       dispatch({ type: "PATCH_ARTEFACT_DRAFT", patch: (d) => ({ ...d, artefactFields: d.artefactFields.filter((f) => f.id !== id) }) });
       return;
     }
-    dispatch({ type: "PATCH_ARTEFACT_DRAFT", patch: (d) => ({ ...d, artefactFields: d.artefactFields.map((f) => (f.id === id ? { ...saved, description: saved.description ?? "", prompt: saved.prompt ?? "" } : f)) }) });
+    dispatch({ type: "PATCH_ARTEFACT_DRAFT", patch: (d) => ({ ...d, artefactFields: d.artefactFields.map((f) => (f.id === id ? normalizeArtefactField({ ...saved }) : f)) }) });
   }, [state.artefactDraft, state.settings.artefactFields, dispatch]);
 
   // --- artefact-analysis system instruction (artefact tab, artefact-analysis
@@ -2324,7 +2296,7 @@ export function useActions(state: AppState, dispatch: Dispatch, persist: Persist
   // Override gating for the unified System Prompt. Disabled by default (the
   // prompt's preamble tells the model how to format responses); editing is
   // unlocked by a warning-confirmed Override, and Reset restores the default.
-  const setPromptEditing = useCallback((editing: boolean) => dispatch({ type: "SET_CONTRACT_EDITING", editing }), [dispatch]);
+  const setPromptEditing = useCallback((editing: boolean) => dispatch({ type: "SET_PROMPT_EDITING", editing }), [dispatch]);
   const overridePrompt = useCallback(async () => {
     const ok = await confirmDelete({
       title: "Override system prompt?",
@@ -2338,69 +2310,53 @@ export function useActions(state: AppState, dispatch: Dispatch, persist: Persist
     setPromptEditing(true);
   }, [confirmDelete, state.artefactDraft, state.settings.artefactAnalysisSystemPromptInstruction, updateArtefactAnalysisSystemPromptInstruction, setPromptEditing]);
 
-  // --- settings import/export ---
-  const exportSettings = useCallback(async () => {
-    const json = JSON.stringify(state.settings, null, 2);
+  // --- partition preamble (catalogue fields tab, the Component Partition
+  // judge). Deferred draft + per-card save + Override gating, mirroring the
+  // artefact-analysis instruction above.
+  const updatePartitionSystemPromptInstruction = useCallback((value: string) => {
+    patchDraft((d) => ({ ...d, partitionSystemPromptInstruction: value }));
+  }, [patchDraft]);
+  const savePartitionSystemPromptInstruction = useCallback(async () => {
+    const draft = state.fieldDraft;
+    if (!draft) return;
+    dispatch({ type: "SET_FIELD_CARD_STATUS", id: "partition-instruction", status: "saving" });
     try {
-      const target = await save({ defaultPath: "ac-settings.json", filters: [{ name: "JSON", extensions: ["json"] }] });
-      if (target) await writeTextFile(target, json);
+      await patchNow((s) => ({ ...s, partitionSystemPromptInstruction: draft.partitionSystemPromptInstruction }));
+      dispatch({ type: "SET_FIELD_CARD_STATUS", id: "partition-instruction", status: "ok" });
     } catch {
-      const a = document.createElement("a");
-      a.href = "data:application/json;charset=utf-8," + encodeURIComponent(json);
-      a.download = "ac-settings.json";
-      a.click();
+      dispatch({ type: "SET_FIELD_CARD_STATUS", id: "partition-instruction", status: "err" });
     }
-  }, [state.settings]);
-
-  const importSettings = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const f = e.target.files?.[0];
-    if (!f) return;
-    // Reset the input so selecting the same file again re-fires onChange.
-    e.target.value = "";
-    let text: string;
-    try {
-      text = await f.text();
-    } catch {
-      alert("Could not read the selected file.");
-      return;
-    }
-    // Validate the untrusted import payload before trusting it as Settings.
-    let raw: unknown;
-    try {
-      raw = JSON.parse(text);
-    } catch (err) {
-      alert(`Invalid settings file: not valid JSON.\n${(err as Error).message}`);
-      return;
-    }
-    // Migrate a pre-VocabSource export (old `vocabularyLists` key) and the
-    // pre-rename `visionSystemPromptInstruction` prompt key, then validate
-    // with the same tolerant schema loadState uses — an imported
-    // file can be just as old/partial as a persisted one, and
-    // withDefaultSettings fills any gaps (e.g. a pre-embeddings export
-    // missing `embeddingProviders`/`activeEmbeddingProvider` entirely).
-    const migrated = migrateLegacyVisionPromptKey(stripBuiltinLegacyVocabFields(migrateLegacyVocabularyLists(raw)));
-    const parsed = PersistedSettingsSchema.safeParse(migrated);
-    if (!parsed.success) {
-      const first = parsed.error.issues[0];
-      const path = first.path.length ? ` at ${first.path.join(".")}` : "";
-      alert(`Invalid settings file${path}: ${first.message}`);
-      return;
-    }
-    const imp = parsed.data as Settings;
-    patch(() => withDefaultSettings(imp));
-  }, [patch]);
+  }, [state.fieldDraft, patchNow, dispatch]);
+  const discardPartitionSystemPromptInstruction = useCallback(() => {
+    const draft = state.fieldDraft;
+    if (!draft) return;
+    dispatch({ type: "SET_FIELD_CARD_STATUS", id: "partition-instruction", status: null });
+    patchDraft((d) => ({ ...d, partitionSystemPromptInstruction: state.settings.partitionSystemPromptInstruction ?? "" }));
+  }, [state.fieldDraft, state.settings.partitionSystemPromptInstruction, patchDraft]);
+  const overridePartitionPrompt = useCallback(async () => {
+    const ok = await confirmDelete({
+      title: "Override partition prompt?",
+      message: "This prompt frames the separate call that decides what counts as one distinct component per field. Editing it changes how fields are split before vocabulary matching. Only continue if you know what you're doing.",
+      confirmLabel: "Override",
+    });
+    if (!ok) return;
+    // Seed the draft with the default so editing starts from known-good text.
+    const current = state.fieldDraft?.partitionSystemPromptInstruction ?? state.settings.partitionSystemPromptInstruction ?? "";
+    if (!current) updatePartitionSystemPromptInstruction(_DEF_PARTITION_SYSTEM_PROMPT_INSTRUCTION);
+    setPromptEditing(true);
+  }, [confirmDelete, state.fieldDraft, state.settings.partitionSystemPromptInstruction, updatePartitionSystemPromptInstruction, setPromptEditing]);
 
   return {
     setAllExpanded,
     toggleDark, goMain, goSettings, setTab, zoomIn, zoomOut, toggleLogs, setLogsOpen,
     onUploadClick, onDragOver, onDragLeave, onDrop, removeFile, dismissParseError, startQueue, stopQueue, retryFailed, queueRow, dequeueRow, stopRow, deleteRow, deleteFileRows, onResizeStart, onSourceLabelResizeStart, onImagePaneResizeStart,
-    toggleRow, setFilter, setSearch, toggleSearchColAf, toggleSearchColCat, setSearchColsAf, setSearchColsCat, dismissExportWarning, exportResults, onTriggerClick, setFieldSearch, toggleFieldValue, clearField, setOpenFieldValue,
+    toggleRow, setFilter, setSearch, toggleSearchColAf, toggleSearchColCat, setSearchColsAf, setSearchColsCat, dismissExportWarning, exportResults, toggleFieldValue, clearField, setOpenFieldValue,
     toggleSF, reorderFields, removeField, updateField, addVocabSrc, removeVocabSrc, saveFieldCard, discardFieldCard, startAddField, toggleProv,
-    startAddVocabSource, addFilesToSource, removeFileFromSource, downloadVocabFile, toggleSourceFieldAI, setVocabIngestionField, setVocabLabelField, setVocabBadgeField, syncVocabSource, syncAllVocab, cancelVocabSync, flushVocabSource, flushAllVocab, removeVocabSource, toggleVocab, updateVocabName, reorderVocab, saveVocabCard, discardVocabCard, ensureVocabTermsLoaded, setVocabNetCount, setVocabShortlistCount, setValidationEnabled,
-    startAddProv, setProvF, setProvModel, setProvApiFormat, setProvThinking, setProvAuthHeader, setProvBodyTemplate, setProvBodyKind, setProvFormFields, toggleProvKey, testConn, reorderProv, deleteProv, setActiveProv, saveProvCard, discardProvCard,
-    toggleEmbProv, startAddEmbProv, setEmbProvF, setEmbProvModel, setEmbProvApiFormat, toggleEmbProvKey, testEmbConn, reorderEmbProv, deleteEmbProv, setActiveEmbProv, saveEmbProvCard, discardEmbProvCard,
+    startAddVocabSource, addFilesToSource, removeFileFromSource, setVocabColumnRole, setVocabFileGuidance, vocabFileWritten, syncVocabSource, syncAllVocab, cancelVocabSync, flushVocabSource, flushAllVocab, removeVocabSource, toggleVocab, updateVocabName, reorderVocab, saveVocabCard, discardVocabCard, setVocabNetCount, setVocabShortlistCount,
+    startAddProv, setProvF, setProvModel, setProvApiFormat, setProvThinking, setProvAuthHeader, setProvRequestsPerMinute, setProvBodyTemplate, setProvBodyKind, setProvFormFields, toggleProvKey, testConn, reorderProv, deleteProv, setActiveProv, saveProvCard, discardProvCard,
+    toggleEmbProv, startAddEmbProv, setEmbProvF, setEmbProvModel, setEmbProvApiFormat, setEmbProvAuthHeader, setEmbProvRequestsPerMinute, setEmbProvTextTemplate, setEmbProvImageTemplate, toggleEmbProvKey, testEmbConn, reorderEmbProv, deleteEmbProv, setActiveEmbProv, saveEmbProvCard, discardEmbProvCard,
     toggleAF, reorderAF, updateAF, removeAF, startAddAF, saveArtefactCard, discardArtefactCard, updateArtefactAnalysisSystemPromptInstruction, saveArtefactAnalysisSystemPromptInstruction, discardArtefactAnalysisSystemPromptInstruction, setPromptEditing, overridePrompt,
-    exportSettings, importSettings,
+    updatePartitionSystemPromptInstruction, savePartitionSystemPromptInstruction, discardPartitionSystemPromptInstruction, overridePartitionPrompt,
   };
 }
 

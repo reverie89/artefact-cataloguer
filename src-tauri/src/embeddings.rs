@@ -1,19 +1,25 @@
 //! Vocabulary-source embeddings: one local LanceDB table per source
 //! (`<exe_dir>/vocab_db/vocab_<sourceId>`), an incremental sync that diffs
 //! staged files against the table by row hash (only new/changed rows are
-//! sent to the embedding API), and the nearest-neighbour search used at
-//! parse time to build a candidate shortlist instead of the old full-list
-//! prompt (wired into `ai.rs` in a later pass).
+//! sent to the embedding API), and the nearest-neighbour search the pipeline
+//! uses to build per-component candidate nets.
 //!
 //! LanceDB is embedded (no server) and stores each table as Lance files on
 //! disk — a natural fit beside the existing `exe_dir()`-relative persistence
 //! used by `settings.rs`/`images.rs`.
 //!
 //! Layout: [`provider`] owns the embedding HTTP protocol (text/image embed
-//! calls, retry, connection check), [`store`] the LanceDB persistence and
-//! read paths, [`sync`] the hash-diff sync pipeline. The Tauri commands stay
-//! here as a thin state/command facade over them.
+//! calls, retry), [`custom`] the custom family's request templates and reply
+//! detection, [`connection`] the Test Connection command's listing + model
+//! check, [`store`] the LanceDB persistence and read paths, [`enrich`] the
+//! editor-driven LLM fill pass for staged files (guidance + empty-cell fills,
+//! stateless — the file is the store), and [`sync`] the hash-diff sync
+//! pipeline. The Tauri commands stay here as a thin state/command facade
+//! over them.
 
+mod connection;
+mod custom;
+mod enrich;
 mod provider;
 mod store;
 mod sync;
@@ -31,13 +37,17 @@ use crate::vocab_files::VocabSourceField;
 // re-exported here so external paths like `crate::embeddings::search_similar`
 // stay valid.
 pub use provider::EmbeddingProvider;
-pub(crate) use provider::{embed_image_with_retry, embed_texts};
+pub(crate) use provider::{
+    embed_image, embed_image_request, embed_texts, embed_texts_request, EmbedRequest,
+};
 pub(crate) use store::migrate_legacy_table_names;
 pub use store::CandidateTerm;
 pub use store::{drop_table_best_effort, search_similar};
 
-use provider::{check_connection, EmbeddingConnectionTest};
-use store::{connect_db, flush_source, list_terms, table_exists, table_name, VocabTermRow};
+use connection::{check_connection, EmbeddingConnectionTest};
+pub use enrich::default_enrich_registry;
+use enrich::{enrich_with_registry, EnrichCancelRegistry, EnrichOutcome};
+use store::{connect_db, flush_source, search_terms, table_exists, table_name, VocabTermRow};
 use sync::{run_sync, SyncResult};
 
 const VOCAB_DB_DIR: &str = "vocab_db";
@@ -73,14 +83,52 @@ pub fn cancel_vocab_sync(
     Ok(())
 }
 
-/// Ping the embedding provider: list advertised models (best-effort — some
-/// gateways don't expose this) and, once a model has been picked, perform one
-/// real embed call, which is both the genuine connectivity check and proof the
-/// reply is a real embedding. Two-phase so the UI can bootstrap the model
-/// dropdown from a first call with no model selected: called with an empty
-/// `model`, this only lists models (mirrors `ai::test_connection`); called
-/// again once the user has picked one, it also validates that model via a
-/// real embed call.
+/// LLM-fill the empty cells of one file's Enrichment columns (editor-driven;
+/// the renderer owns file I/O around this call). `enrichKey` (source id +
+/// filename) keys both the progress events on `ac-vocab-enrich` and the
+/// cancellation flag — see `cancel_vocab_enrich`. Rows whose target cells are
+/// all non-empty are never sent; non-empty cells are never overwritten.
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub async fn enrich_vocab_file(
+    app: AppHandle,
+    registry: State<'_, EnrichCancelRegistry>,
+    enrich_key: String,
+    provider: crate::ai::Provider,
+    guidance: String,
+    term_column: String,
+    target_columns: Vec<String>,
+    headers: Vec<String>,
+    rows: Vec<Vec<String>>,
+) -> Result<EnrichOutcome, String> {
+    enrich_with_registry(
+        app,
+        registry.inner().clone(),
+        enrich_key,
+        provider,
+        guidance,
+        term_column,
+        target_columns,
+        headers,
+        rows,
+    )
+    .await
+}
+
+/// Cancel an in-flight enrich run by its enrich key. Idempotent.
+#[tauri::command]
+pub fn cancel_vocab_enrich(
+    registry: State<'_, EnrichCancelRegistry>,
+    enrich_key: String,
+) -> Result<(), String> {
+    crate::embeddings::enrich::cancel_enrich(registry.inner(), &enrich_key);
+    Ok(())
+}
+
+/// Test an embedding provider: list its advertised models and, once a model
+/// has been picked, prove it with one real embed call. The model list is
+/// returned whenever the provider was reached — a failed model check rides
+/// along as `error` instead of discarding it (see `connection::conclude_test`).
 #[tauri::command]
 pub async fn test_embedding_connection(
     provider: EmbeddingProvider,
@@ -171,12 +219,18 @@ pub fn flush_all_vocab() -> Result<(), String> {
     Ok(())
 }
 
-/// Full listing of every term in one source's table, for the manual
-/// vocab-picker dropdown (see `ResultRow.tsx`/`vterms`) — unlike
-/// `search_similar`, this is a plain scan with no vector/ranking, and returns
-/// every row rather than a top-k shortlist. Empty vec (not an error) when the
-/// source has never been synced, matching `search_similar`'s convention.
+/// Bounded substring search over one source's terms, for the manual
+/// vocab-picker dropdown (see `ResultRow.tsx`) — a case-insensitive `contains`
+/// on the term, capped so a whole vocabulary never ships into the renderer.
+/// `limit` arrives from the untrusted renderer and is clamped here; an empty
+/// query returns the earliest stored rows (the picker's initial window).
+/// Empty vec (not an error) when the source has never been synced, matching
+/// `search_similar`'s convention.
 #[tauri::command]
-pub async fn list_vocab_terms(source_id: String) -> Result<Vec<VocabTermRow>, String> {
-    list_terms(source_id).await
+pub async fn search_vocab_terms(
+    source_id: String,
+    query: String,
+    limit: u32,
+) -> Result<Vec<VocabTermRow>, String> {
+    search_terms(source_id, query, limit.clamp(1, 200)).await
 }

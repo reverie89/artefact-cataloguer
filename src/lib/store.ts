@@ -2,7 +2,8 @@
 // via the Rust `load_state` / `save_state` commands. No localStorage.
 
 import { invoke } from "@tauri-apps/api/core";
-import { _DEF, _DEF_ARTEFACT_ANALYSIS_SYSTEM_PROMPT_INSTRUCTION, IMAGE_PANE_W, SOURCE_LABEL_W } from "../app/defaults";
+import { _DEF, _DEF_ARTEFACT_ANALYSIS_SYSTEM_PROMPT_INSTRUCTION, _DEF_IMAGE_COLUMN_PROMPT, _DEF_PARTITION_SYSTEM_PROMPT_INSTRUCTION, IMAGE_PANE_W, SOURCE_LABEL_W, normalizeArtefactField, seedEmptyVocabPrompts } from "../app/defaults";
+import { isImageRoleName } from "./spreadsheet";
 import { PersistedSettingsSchema } from "../app/schema";
 import type { Settings, StateBundle, VocabSource } from "../app/types";
 
@@ -44,9 +45,6 @@ export function migrateLegacyVocabularyLists(raw: unknown): unknown {
     name: vl.name || vl.filename?.replace(/\.[^.]+$/, "") || "Untitled source",
     files: [],
     fields: [],
-    ingestionField: null,
-    labelField: null,
-    badgeField: null,
     embedding: {
       status: "never",
       providerId: null, model: null, lastSyncedAt: null, rowsEmbedded: null, lastError: null,
@@ -58,14 +56,21 @@ export function migrateLegacyVocabularyLists(raw: unknown): unknown {
 }
 
 /**
- * Always-run pre-pass (after {@link migrateLegacyVocabularyLists}) that strips
- * the removed `builtin`/`legacyTerms` fields and rewrites any lingering
- * `status: "legacy"` to `"never"` on a raw persisted settings object, before
- * schema validation. A no-op on settings already in the current shape.
- * Without this, a settings.json written before builtin/legacy were removed
- * would fail `PersistedSettingsSchema.safeParse` (an unrelated extra field on
- * a strict-ish shape) and `loadState` would fall back to a full defaults
- * reset — wiping providers/fields/everything, not just vocab.
+ * Always-run pre-pass (after {@link migrateLegacyVocabularyLists}) that rewrites
+ * a persisted settings object into the current vocab shape, before schema
+ * validation:
+ * - strips the removed `builtin`/`legacyTerms` source fields;
+ * - rewrites a lingering `status: "legacy"` to `"never"`;
+ * - converts the old column shape — per-column `includeForAI` plus
+ *   source-level `ingestionField`/`labelField`/`badgeField` — into per-column
+ *   `role` (ingestion → "term", label column → "label", other includeForAI
+ *   columns → "enrich", everything else "off") and drops the three
+ *   source-level keys.
+ * A no-op on settings already in the current shape. Without this, a
+ * settings.json written before a removal would fail
+ * `PersistedSettingsSchema.safeParse` (an unrelated extra field on a
+ * strict-ish shape) and `loadState` would fall back to a full defaults reset —
+ * wiping providers/fields/everything, not just vocab.
  */
 export function stripBuiltinLegacyVocabFields(raw: unknown): unknown {
   if (typeof raw !== "object" || raw === null) return raw;
@@ -75,8 +80,35 @@ export function stripBuiltinLegacyVocabFields(raw: unknown): unknown {
     const { builtin: _b, legacyTerms: _l, ...rest } = vs;
     void _b; void _l;
     const embedding = rest.embedding as Record<string, unknown> | undefined;
-    if (embedding?.status === "legacy") {
-      return { ...rest, embedding: { ...embedding, status: "never" } };
+    const fixedEmbedding = embedding?.status === "legacy" ? { ...embedding, status: "never" } : embedding;
+    // Column roles: old shape (includeForAI flags + source-level role keys)
+    // → per-column `role`. No-op once `role` is present on the columns.
+    const fields = rest.fields;
+    const ingestionField = typeof rest.ingestionField === "string" ? rest.ingestionField : null;
+    const labelField = typeof rest.labelField === "string" ? rest.labelField : null;
+    if (Array.isArray(fields) && fields.some((f) => (f as Record<string, unknown>).includeForAI !== undefined)) {
+      const typed = (fields as Record<string, unknown>[]).map((f) => {
+        const name = typeof f.name === "string" ? f.name : "";
+        const role =
+          name === ingestionField
+            ? "term"
+            : name === labelField
+              ? "label"
+              : f.includeForAI === true
+                ? "enrich"
+                : "off";
+        return { name, role };
+      });
+      const { ingestionField: _i, labelField: _l2, badgeField: _b2, ...sourceRest } = rest;
+      void _i; void _l2; void _b2;
+      return {
+        ...sourceRest,
+        ...(fixedEmbedding ? { embedding: fixedEmbedding } : {}),
+        fields: typed,
+      };
+    }
+    if (fixedEmbedding && fixedEmbedding !== embedding) {
+      return { ...rest, embedding: fixedEmbedding };
     }
     return rest;
   });
@@ -101,6 +133,73 @@ export function migrateLegacyVisionPromptKey(raw: unknown): unknown {
   return { ...rest, artefactAnalysisSystemPromptInstruction: legacy };
 }
 
+/** The first line of the old default system prompt's reply-contract block.
+ *  Everything from this marker to the end of a stored prompt predates the
+ *  contract moving into Rust (`build_unified_prompt`), so the cleanup cuts it
+ *  — including reworded variants: the tail after the marker is the format
+ *  template by construction. */
+const LEGACY_REPLY_CONTRACT_MARKER = "Reply ONLY in this XML format";
+
+/**
+ * One-time cleanup, applied on every load (debug and release alike): remove
+ * the reply-contract block a stored system prompt still carries from the days
+ * when the format template lived in the editable preamble. The contract is
+ * now Rust-appended (`build_unified_prompt`) and must not drift against an
+ * editable copy. Idempotent; prompts without the marker are untouched.
+ */
+export function stripLegacyReplyContract(raw: unknown): unknown {
+  if (typeof raw !== "object" || raw === null) return raw;
+  const obj = raw as Record<string, unknown>;
+  const prompt = obj.artefactAnalysisSystemPromptInstruction;
+  if (typeof prompt !== "string") return raw;
+  const marker = prompt.indexOf(LEGACY_REPLY_CONTRACT_MARKER);
+  if (marker === -1) return raw;
+  return { ...obj, artefactAnalysisSystemPromptInstruction: prompt.slice(0, marker).trimEnd() };
+}
+
+/**
+ * One-time migration to the image column's `role: "image"` designation, for
+ * settings saved before the role existed (those columns carried no `role`
+ * key, which the schema defaults to `"value"`). Designates the column whose
+ * name matched the old name-based image role; if none matches, the first
+ * column — every settings file ships with a image-column candidate, so a
+ * designation always exists. Collapses stray duplicates. Idempotent.
+ */
+export function migrateArtefactImageRole(raw: unknown): unknown {
+  if (typeof raw !== "object" || raw === null) return raw;
+  const obj = raw as Record<string, unknown>;
+  const fields = obj.artefactFields;
+  if (!Array.isArray(fields) || fields.length === 0) return raw;
+  let designated = false;
+  let changed = false;
+  const typed = fields.map((f) => {
+    if (typeof f !== "object" || f === null) return f;
+    const col = f as Record<string, unknown>;
+    if (col.role === "image") {
+      if (!designated) {
+        designated = true;
+        return col;
+      }
+      changed = true;
+      return { ...col, role: "value" };
+    }
+    if (!designated && (col.role === undefined || col.role === "value") && isImageRoleName(typeof col.name === "string" ? col.name : "")) {
+      designated = true;
+      changed = true;
+      return { ...col, role: "image" };
+    }
+    return col;
+  });
+  if (!designated) {
+    const first = typed[0];
+    if (typeof first === "object" && first !== null) {
+      (typed[0] as Record<string, unknown>) = { ...(first as Record<string, unknown>), role: "image" };
+      changed = true;
+    }
+  }
+  return changed ? { ...obj, artefactFields: typed } : raw;
+}
+
 /** Parse a stringified px width from the persisted bundle: clamp to
  *  [min, max], fall back on anything unparseable — bundle values are
  *  hand-editable and may predate the key. */
@@ -115,9 +214,14 @@ export async function loadState(): Promise<LoadedState> {
     const bundle = await invoke<StateBundle>("load_state");
     // Validate the persisted (hand-editable, possibly older-schema) settings
     // before trusting them, instead of casting blindly. Legacy vocab lists are
-    // migrated and the legacy prompt-instruction key renamed first so the
-    // schema only ever sees the current shape.
-    const migrated = migrateLegacyVisionPromptKey(stripBuiltinLegacyVocabFields(migrateLegacyVocabularyLists(bundle.ac_settings)));
+    // migrated, the legacy prompt-instruction key renamed, the image column's
+    // role designated, and the stale reply contract stripped from stored
+    // prompts first so the schema only ever sees the current shape.
+    const migrated = stripLegacyReplyContract(
+      migrateArtefactImageRole(
+        migrateLegacyVisionPromptKey(stripBuiltinLegacyVocabFields(migrateLegacyVocabularyLists(bundle.ac_settings))),
+      ),
+    );
     const parsed = PersistedSettingsSchema.safeParse(migrated);
     let settings: Settings;
     if (parsed.success) {
@@ -145,35 +249,48 @@ export async function loadState(): Promise<LoadedState> {
  *  catalogue arrays from `_DEF()` when absent (normal first-run path).
  *
  *  Pre-XML-pipeline keys (`systemPromptInstruction`, `systemPromptContractOverride`
- *  — the old Call-2 prompt and JSON contract) and the renamed `call3Enabled`
- *  setting (now `validationEnabled`) are dropped here: the JSON contract is
- *  fundamentally replaced by the fixed XML contract built in Rust, and the
- *  rename is breaking by design. Their old values cannot carry over. The
- *  persona now lives in `artefactAnalysisSystemPromptInstruction`. */
+ *  — the old prompt and JSON contract) and the removed validation-off settings
+ *  (`call3Enabled`, `validationEnabled`, `vocabMinSimilarity` — validation now
+ *  always runs) are dropped here: the JSON contract is fundamentally replaced
+ *  by the fixed XML contract built in Rust, and the removals are breaking by
+ *  design — the old values cannot carry over. The persona now lives in
+ *  `artefactAnalysisSystemPromptInstruction`. */
 export function withDefaultSettings(settings: Settings): Settings {
   const def = _DEF();
+  // One-time backfill: settings saved before the counting definitions moved
+  // into the per-field prompts get their empty vocab prompts seeded. This
+  // function is the only loading path, and it always sets the done-flag — so
+  // the migration runs exactly once (the saved flag afterwards), and a prompt
+  // the user deliberately cleared after that stays cleared.
+  const fields = settings.fieldPromptDefinitionsBackfilled || !settings.fields
+    ? settings.fields
+    : seedEmptyVocabPrompts(settings.fields);
+  // One-time backfill: settings saved before the image column carried a
+  // prompt seed get its empty prompt filled with the default description
+  // guidance — the user then sees and edits real text instead of an invisible
+  // Rust-side fallback. Same done-flag contract as the vocab backfill above.
+  const artefactFields = (settings.artefactFields ?? def.artefactFields).map((f) =>
+    !settings.imageColumnPromptBackfilled && f.role === "image" && !f.prompt?.trim()
+      ? { ...f, prompt: _DEF_IMAGE_COLUMN_PROMPT }
+      : f,
+  );
   return {
     artefactAnalysisSystemPromptInstruction: settings.artefactAnalysisSystemPromptInstruction ?? _DEF_ARTEFACT_ANALYSIS_SYSTEM_PROMPT_INSTRUCTION,
+    partitionSystemPromptInstruction: settings.partitionSystemPromptInstruction ?? _DEF_PARTITION_SYSTEM_PROMPT_INSTRUCTION,
     vocabNetCount: settings.vocabNetCount ?? def.vocabNetCount,
     vocabShortlistCount: settings.vocabShortlistCount ?? def.vocabShortlistCount,
-    validationEnabled: settings.validationEnabled ?? def.validationEnabled,
     activeProvider: settings.activeProvider ?? settings.providers?.[0]?.id ?? null,
-    fields: settings.fields ?? def.fields,
+    fields: fields ?? def.fields,
     vocabSources: settings.vocabSources ?? def.vocabSources,
     providers: settings.providers ?? [],
     embeddingProviders: settings.embeddingProviders ?? [],
     activeEmbeddingProvider: settings.activeEmbeddingProvider ?? settings.embeddingProviders?.[0]?.id ?? null,
-    artefactFields: (settings.artefactFields ?? def.artefactFields).map((f) => ({
-      ...f,
-      description: f.description ?? "",
-      prompt: f.prompt ?? "",
-      // Coalesce for in-memory construction paths that omit the flag — the
-      // schema already defaults persisted loads to true, but a freshly-built
-      // ArtefactField (e.g. in tests) may not set it.
-      includeInExport: f.includeInExport ?? true,
-      useColumnLetter: f.useColumnLetter ?? false,
-      column: f.column ?? "",
-    })),
+    artefactFields: artefactFields.map(normalizeArtefactField),
+    fieldPromptDefinitionsBackfilled: true,
+    imageColumnPromptBackfilled: true,
+    // Absent on pre-update-check settings files: "no release seen yet", so the
+    // first startup after the upgrade runs the check.
+    knownLatestVersion: settings.knownLatestVersion ?? "",
   };
 }
 

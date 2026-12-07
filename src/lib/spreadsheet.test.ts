@@ -1,18 +1,21 @@
 import { describe, expect, it } from "vitest";
 import ExcelJS from "exceljs";
 
-import { columnLetterToIndex, parseArtefactFile, recordValueFor } from "./spreadsheet";
+import { columnLetterToIndex, isImageRoleName, parseArtefactFile, recordValueFor } from "./spreadsheet";
 import { _DEF } from "../app/defaults";
 import type { Settings } from "../app/types";
 
 /** Minimal settings: only artefactFields is consulted by parseArtefactFile.
- *  Header-text identification (the default) for every field. */
+ *  Header-text identification (the default) for every field; a field named
+ *  "Image"/"Images" carries the image role (the fixtures keep the legacy
+ *  name-based convention of these tests). */
 function settings(fieldNames: string[]): Settings {
   return {
     ..._DEF(),
     artefactFields: fieldNames.map((name, i) => ({
       id: `af${i + 1}`,
       name,
+      role: isImageRoleName(name) ? "image" : "value",
       description: "",
       prompt: "",
       includeForAI: true,
@@ -25,13 +28,15 @@ function settings(fieldNames: string[]): Settings {
 
 /** Settings with per-field Identify By bindings: a `column` + useColumnLetter
  *  (default true for this factory) reads positionally; useColumnLetter false
- *  with a stored letter exercises the ignored-binding path. */
-function boundSettings(bindings: { name: string; column?: string; useColumnLetter?: boolean }[]): Settings {
+ *  with a stored letter exercises the ignored-binding path. A binding may pin
+ *  `role` explicitly (the fixtures default to the legacy name convention). */
+function boundSettings(bindings: { name: string; column?: string; useColumnLetter?: boolean; role?: "value" | "image" }[]): Settings {
   return {
     ..._DEF(),
     artefactFields: bindings.map((b, i) => ({
       id: `af${i + 1}`,
       name: b.name,
+      role: b.role ?? (isImageRoleName(b.name) ? "image" : "value"),
       description: "",
       prompt: "",
       includeForAI: true,
@@ -42,9 +47,13 @@ function boundSettings(bindings: { name: string; column?: string; useColumnLette
   };
 }
 
+/** The import-gate problem appended when the fixture configures no image-role
+ *  column (most tests here exercise other resolution paths and skip it). */
+const NO_IMAGE_COLUMN_PROBLEM =
+  "No image column configured — the Artefact File settings must designate exactly one image column.";
+
 /** Build an in-memory .xlsx from an array-of-arrays and return it as a File. */
-async function xlsxFile(rows: unknown[][], filename = "test.xlsx"): Promise<File> {
-  const wb = new ExcelJS.Workbook();
+async function xlsxFile(rows: unknown[][], filename = "test.xlsx"): Promise<File> {  const wb = new ExcelJS.Workbook();
   const ws = wb.addWorksheet("Sheet1");
   ws.addRows(rows);
   const buf = await wb.xlsx.writeBuffer();
@@ -182,13 +191,13 @@ describe("parseArtefactFile", () => {
     ]);
 
     const byName = await parseArtefactFile(file, settings(["Material", "Title"]));
-    expect(byName.columnProblems).toEqual(["Duplicate column header: Material"]);
+    expect(byName.columnProblems).toEqual(["Duplicate column header: Material", NO_IMAGE_COLUMN_PROBLEM]);
 
     const byLetter = await parseArtefactFile(file, boundSettings([
       { name: "Material", column: "A" },
       { name: "Title", column: "C" },
     ]));
-    expect(byLetter.columnProblems).toEqual(["Duplicate column header: Material"]);
+    expect(byLetter.columnProblems).toEqual(["Duplicate column header: Material", NO_IMAGE_COLUMN_PROBLEM]);
   });
 
   it("resolves rich-text header cells to their plain text", async () => {
@@ -214,7 +223,7 @@ describe("parseArtefactFile", () => {
     );
 
     expect(missingColumns).toEqual([]);
-    expect(columnProblems).toEqual([]);
+    expect(columnProblems).toEqual([NO_IMAGE_COLUMN_PROBLEM]);
     expect(rows[0].record).toEqual({ Material: "bronze", "Hist. Signi [NOT Published info]": "fine piece" });
   });
 });
@@ -233,7 +242,7 @@ describe("parseArtefactFile with column bindings", () => {
     ]));
 
     expect(missingColumns).toEqual([]);
-    expect(columnProblems).toEqual([]);
+    expect(columnProblems).toEqual([NO_IMAGE_COLUMN_PROBLEM]);
     // Letter fields are keyed by the configured name; header-text fields by
     // the sheet's own header; unbound columns keep their header text.
     expect(rows[0].record).toEqual({ Title: "Lee", "Object Name": "Cup", "Some Header B": "ignored" });
@@ -248,7 +257,10 @@ describe("parseArtefactFile with column bindings", () => {
     ]));
 
     expect(missingColumns).toEqual([]);
-    expect(columnProblems).toEqual(["No spreadsheet column assigned for: Unassigned"]);
+    expect(columnProblems).toEqual([
+      NO_IMAGE_COLUMN_PROBLEM,
+      "No spreadsheet column assigned for: Unassigned",
+    ]);
   });
 
   it("ignores a stored letter when the field identifies by Header Text", async () => {
@@ -264,7 +276,7 @@ describe("parseArtefactFile with column bindings", () => {
     ]));
 
     expect(missingColumns).toEqual(["Material"]);
-    expect(columnProblems).toEqual([]);
+    expect(columnProblems).toEqual([NO_IMAGE_COLUMN_PROBLEM]);
   });
 
   it("excludes a bound image column from records but keeps the row hint", async () => {
@@ -284,6 +296,45 @@ describe("parseArtefactFile with column bindings", () => {
     expect(discardedColumns["Image"]).toBe("image bytes (sent to the AI separately)");
   });
 
+  it("rejects the sheet when the image column's header is missing, naming it", async () => {
+    // The import gate: the image column is mandatory, so a sheet where its
+    // configured header doesn't resolve is rejected up front with a named
+    // error — not silently parsed as a photo-less file.
+    const file = await xlsxFile([
+      ["Object Name", "Title"],
+      ["Cup", "Lee"],
+    ]);
+
+    const { missingColumns, columnProblems, imageRowIndices } = await parseArtefactFile(file, boundSettings([
+      { name: "Object Name", useColumnLetter: false },
+      { name: "Fotos", role: "image", useColumnLetter: false },
+    ]));
+
+    expect(columnProblems).toEqual([
+      'The image column\'s header ("Fotos") is not in the sheet. Add that header, or change the image column\'s name in settings.',
+    ]);
+    // The generic missing-column entry is folded into the named gate error.
+    expect(missingColumns).toEqual([]);
+    expect(imageRowIndices).toEqual([]);
+  });
+
+  it("parses when the image column's header resolves under an arbitrary name", async () => {
+    // The role is a designation: any header name works once it matches.
+    const file = await xlsxFile([
+      ["Object Name", "Bild"],
+      ["Cup", "(image present)"],
+    ]);
+    const { missingColumns, columnProblems, imageRowIndices, rows } = await parseArtefactFile(file, boundSettings([
+      { name: "Object Name", useColumnLetter: false },
+      { name: "Bild", role: "image", useColumnLetter: false },
+    ]));
+    expect(missingColumns).toEqual([]);
+    expect(columnProblems).toEqual([]);
+    expect(imageRowIndices).toEqual([0]);
+    // The image cell's text never enters the record.
+    expect(rows[0].record).toEqual({ "Object Name": "Cup" });
+  });
+
   it("reports invalid, out-of-range, colliding, and overlapping bindings", async () => {
     const file = await xlsxFile([
       ["Object Name", "B"],
@@ -300,6 +351,7 @@ describe("parseArtefactFile with column bindings", () => {
 
     expect(missingColumns).toEqual([]);
     expect(columnProblems).toEqual([
+      NO_IMAGE_COLUMN_PROBLEM,
       'Column "1A" is not a valid Excel column letter for: Invalid',
       'Column "AB" is outside the sheet for: Out of range',
       'Fields "Assigned" and "Collides" are both bound to column B',

@@ -7,24 +7,27 @@ import {
   emptyEmbedding,
   markStaleIfSynced,
   newVocabSource,
+  reconcileEmbedding,
   sourceWithAddedFiles,
   sourceWithRemovedFile,
   syncInputsChanged,
   updateVocabSource,
+  vocabSyncBlockReason,
+  vocabSyncErrorHint,
   withoutVocabSource,
   withReorderedVocabSources,
 } from "./vocabSettings";
 
 function source(partial: Partial<VocabSource> = {}): VocabSource {
-  return { id: "s", name: "", files: [], fields: [], ingestionField: null, labelField: null, badgeField: null, embedding: emptyEmbedding(), ...partial };
+  return { id: "s", name: "", files: [], fields: [], embedding: emptyEmbedding(), ...partial };
 }
 
 function settings(vocabSources: VocabSource[]): Settings {
   return {
     artefactAnalysisSystemPromptInstruction: "",
+    partitionSystemPromptInstruction: "",
     vocabNetCount: 20,
     vocabShortlistCount: 3,
-    validationEnabled: false,
     fields: [],
     vocabSources,
     providers: [],
@@ -32,6 +35,9 @@ function settings(vocabSources: VocabSource[]): Settings {
     embeddingProviders: [],
     activeEmbeddingProvider: null,
     artefactFields: [],
+    fieldPromptDefinitionsBackfilled: true,
+    imageColumnPromptBackfilled: true,
+    knownLatestVersion: "",
   };
 }
 
@@ -49,6 +55,36 @@ describe("markStaleIfSynced", () => {
     for (const status of ["never", "stale", "syncing", "error"] as const) {
       const e = { ...emptyEmbedding(), status };
       expect(markStaleIfSynced(e)).toBe(e);
+    }
+  });
+});
+
+describe("reconcileEmbedding", () => {
+  it("keeps a synced claim backed by an existing table untouched", () => {
+    const e = { ...emptyEmbedding(), status: "synced" as const, model: "bge-m3", rowsEmbedded: 42 };
+    expect(reconcileEmbedding(e, true)).toBe(e);
+  });
+
+  it("lands a synced claim with a missing table stale, keeping its metadata", () => {
+    const e = { ...emptyEmbedding(), status: "synced" as const, model: "bge-m3", rowsEmbedded: 42 };
+    expect(reconcileEmbedding(e, false)).toEqual({ ...e, status: "stale" });
+  });
+
+  it("lands a stranded syncing status stale when the table exists, keeping metadata", () => {
+    const e = { ...emptyEmbedding(), status: "syncing" as const, model: "bge-m3", lastError: "HTTP 429: rate limited" };
+    expect(reconcileEmbedding(e, true)).toEqual({ ...e, status: "stale" });
+  });
+
+  it("resets a stranded syncing status to never when no table was written", () => {
+    const e = { ...emptyEmbedding(), status: "syncing" as const, model: "bge-m3" };
+    expect(reconcileEmbedding(e, false)).toEqual(emptyEmbedding());
+  });
+
+  it("leaves every other status untouched", () => {
+    for (const status of ["never", "stale", "error"] as const) {
+      const e = { ...emptyEmbedding(), status };
+      expect(reconcileEmbedding(e, true)).toBe(e);
+      expect(reconcileEmbedding(e, false)).toBe(e);
     }
   });
 });
@@ -78,27 +114,44 @@ describe("emptyEmbedding / newVocabSource", () => {
   it("returns fresh instances so callers never share mutations", () => {
     expect(emptyEmbedding()).not.toBe(emptyEmbedding());
     expect(newVocabSource("a").embedding).not.toBe(newVocabSource("b").embedding);
-    expect(newVocabSource("x")).toEqual({ id: "x", name: "", files: [], fields: [], ingestionField: null, labelField: null, badgeField: null, embedding: emptyEmbedding() });
+    expect(newVocabSource("x")).toEqual({ id: "x", name: "", files: [], fields: [], embedding: emptyEmbedding() });
   });
 });
 
 describe("sourceWithAddedFiles", () => {
   it("appends files and merges newly-detected columns without duplicating known ones", () => {
     const v = source({
-      fields: [{ name: "term", includeForAI: true }, { name: "notes", includeForAI: false }],
+      fields: [{ name: "term", role: "term" }, { name: "notes", role: "off" }],
       embedding: { ...emptyEmbedding(), status: "synced", model: "m" },
     });
     const out = sourceWithAddedFiles(v, [staged("f1", ["term", "gloss"])]);
     expect(out.files.map((f) => f.filename)).toEqual(["f1.xlsx"]);
     expect(out.files[0]).toMatchObject({ sizeBytes: 1024, rowCountLast: 7, addedDate: "2026-08-27" });
-    // "term" already existed (keep its config); "gloss" is new (default included).
+    // "term" already existed (keep its role); "gloss" is new (unused until
+    // the user assigns a role).
     expect(out.fields).toEqual([
-      { name: "term", includeForAI: true },
-      { name: "notes", includeForAI: false },
-      { name: "gloss", includeForAI: true },
+      { name: "term", role: "term" },
+      { name: "notes", role: "off" },
+      { name: "gloss", role: "off" },
     ]);
     expect(out.embedding.status).toBe("stale");
     expect(out.embedding.model).toBe("m");
+  });
+
+  // No role is ever assigned by an upload — the user picks Term from the
+  // file table's header, and sync stays blocked until they do.
+  it("assigns no role on a source's first upload", () => {
+    const out = sourceWithAddedFiles(source(), [staged("f1", ["term", "gloss"])]);
+    expect(out.fields).toEqual([
+      { name: "term", role: "off" },
+      { name: "gloss", role: "off" },
+    ]);
+  });
+
+  it("does not reintroduce a Term role the user removed", () => {
+    const cleared = source({ fields: [{ name: "colA", role: "off" }, { name: "colB", role: "off" }] });
+    const out = sourceWithAddedFiles(cleared, [staged("f2", ["colC"])]);
+    expect(out.fields.every((f) => f.role === "off")).toBe(true);
   });
 
   it("leaves a never-synced source's embedding status alone", () => {
@@ -138,16 +191,29 @@ describe("sourceWithRemovedFile", () => {
   });
 });
 
+describe("vocabSyncBlockReason", () => {
+  const files = [{ id: "f1", filename: "one.csv", addedDate: "", sizeBytes: 1 }];
+  const ready = source({ files, fields: [{ name: "Term", role: "term" }] });
+
+  it("blocks on missing files, then provider, then unassigned Term — in that order", () => {
+    expect(vocabSyncBlockReason(source(), false)).toBe("Add at least one file first");
+    expect(vocabSyncBlockReason(ready, false)).toBe(
+      "Add and activate an embedding provider in Settings → Model Providers first",
+    );
+    expect(vocabSyncBlockReason(source({ files }), true)).toBe("Assign the Term role to a column first");
+    expect(vocabSyncBlockReason(ready, true)).toBeNull();
+  });
+});
+
 describe("syncInputsChanged", () => {
   const base = source({
     files: [{ id: "f1", filename: "one.csv", addedDate: "", sizeBytes: 1 }],
-    fields: [{ name: "term", includeForAI: true }, { name: "notes", includeForAI: false }],
-    ingestionField: "term",
+    fields: [{ name: "term", role: "term" }, { name: "notes", role: "off" }],
   });
 
   it("is false when the sync-relevant inputs are unchanged", () => {
-    // Display-only config (name, label/badge fields) never affects embeddings.
-    const touched = { ...base, name: "Renamed", labelField: "term", badgeField: "notes" };
+    // Display-only config (name, label roles) never affects embeddings.
+    const touched = { ...base, name: "Renamed", fields: base.fields.map((f) => (f.name === "notes" ? { ...f, role: "label" as const } : f)) };
     expect(syncInputsChanged(base, touched)).toBe(false);
   });
 
@@ -156,10 +222,12 @@ describe("syncInputsChanged", () => {
     expect(syncInputsChanged(base, sourceWithRemovedFile(base, "one.csv"))).toBe(true);
   });
 
-  it("is true when the ingestion column or an includeForAI flag flipped", () => {
-    expect(syncInputsChanged(base, { ...base, ingestionField: "notes" })).toBe(true);
-    const toggled = { ...base, fields: base.fields.map((f) => (f.name === "term" ? { ...f, includeForAI: false } : f)) };
-    expect(syncInputsChanged(base, toggled)).toBe(true);
+  it("is true when a term/enrich role changed or a retrieval column flipped", () => {
+    // Term moved to another column.
+    expect(syncInputsChanged(base, { ...base, fields: base.fields.map((f) => (f.name === "term" ? { ...f, role: "off" as const } : f.name === "notes" ? { ...f, role: "term" as const } : f)) })).toBe(true);
+    // A column left the retrieval set (term/enrich → off).
+    const offed = { ...base, fields: base.fields.map((f) => (f.name === "term" ? { ...f, role: "off" as const } : f)) };
+    expect(syncInputsChanged(base, offed)).toBe(true);
   });
 });
 
@@ -208,8 +276,8 @@ describe("withoutVocabSource", () => {
   it("drops the source and prunes dangling field references", () => {
     const s = settings([source({ id: "a" }), source({ id: "b" })]);
     s.fields = [
-      { id: "f1", name: "Material", type: "vocab", layout: "row", prompt: "", vocabSources: ["a", "b"], maxComponents: 1 },
-      { id: "f2", name: "Era", type: "open", layout: "row", prompt: "", vocabSources: [], maxComponents: 1 },
+      { id: "f1", name: "Material", type: "vocab", prompt: "", vocabSources: ["a", "b"], maxComponents: 1, netCount: null, shortlistCount: null },
+      { id: "f2", name: "Era", type: "open", prompt: "", vocabSources: [], maxComponents: 1, netCount: null, shortlistCount: null },
     ];
     const out = withoutVocabSource(s, "a");
     expect(out.vocabSources.map((v) => v.id)).toEqual(["b"]);
@@ -227,5 +295,23 @@ describe("withReorderedVocabSources", () => {
   it("ignores ids that don't persist", () => {
     const s = settings([source({ id: "a" }), source({ id: "b" })]);
     expect(withReorderedVocabSources(s, ["b", "draft-only"]).vocabSources.map((v) => v.id)).toEqual(["b"]);
+  });
+});
+
+describe("vocabSyncErrorHint", () => {
+  it("classifies the raw error wordings the sync path produces", () => {
+    expect(vocabSyncErrorHint("embed response read failedHTTP 401: Unauthorized")).toContain("rejected the API key");
+    expect(vocabSyncErrorHint("embed response read failedHTTP 403: Forbidden")).toContain("rejected the API key");
+    expect(vocabSyncErrorHint("embed response read failedHTTP 429: Too Many Requests")).toContain("rate-limited");
+    expect(vocabSyncErrorHint("embed response read failedHTTP 503: Service Unavailable")).toContain("server error");
+    expect(vocabSyncErrorHint("embed request failed: operation timed out")).toContain("timed out");
+    expect(vocabSyncErrorHint("embed request failed: error sending request for url")).toContain("reach the embedding provider");
+    expect(vocabSyncErrorHint("read failed: no such column")).toContain("couldn't be read");
+    expect(vocabSyncErrorHint("\"x.csv\" is not a readable spreadsheet (bad zip)")).toContain("couldn't be read");
+    expect(vocabSyncErrorHint("embed response parse failed: unexpected token")).toContain("couldn't parse");
+  });
+
+  it("falls back to a generic pointer for unknown errors", () => {
+    expect(vocabSyncErrorHint("lancedb: internal wobble")).toContain("see Logs for details");
   });
 });

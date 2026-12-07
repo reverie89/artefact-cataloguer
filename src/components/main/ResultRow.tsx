@@ -1,15 +1,25 @@
-import { Ban, Check, ChevronDown, ChevronUp, Image as ImageIcon, Play, Plus, RotateCcw, Search, Trash2, X, XCircle, Zap } from "lucide-react";
-import { useEffect, useState } from "react";
+import { Ban, ChevronDown, ChevronUp, Image as ImageIcon, Loader2, Play, RotateCcw, Trash2, X, XCircle, Zap } from "lucide-react";
+import { memo, useEffect, useRef, useState } from "react";
 import type { AppActions } from "../../app/actions";
 import type { AppState } from "../../app/state";
 import type { ArtefactRow } from "../../app/types";
 import { _ST } from "../../app/defaults";
-import { vterms } from "../../app/styles";
-import { isImageRoleName, recordValueFor } from "../../lib/spreadsheet";
+import { displayName, termLabel } from "../../app/styles";
+import { labelField } from "../../app/vocabColumnRoles";
+import { NODE_NAMES } from "../../lib/pipelineFlow";
+import { recordValueFor } from "../../lib/spreadsheet";
+import { rowShade } from "../../lib/rowShade";
+import { SectionLabel } from "@/components/common/SectionLabel";
+import { useConfirmingTarget } from "../../hooks/useConfirmingTarget";
+import { bySimilarityDesc } from "./VocabCombobox";
+import { PICKER_WINDOW, searchVocabTerms } from "../../lib/vocab";
+import { useDebouncedValue } from "../../hooks/useDebouncedValue";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
+import { KeyValueTable } from "@/components/common/KeyValueTable";
 import { ImageLightbox } from "@/components/common/ImageLightbox";
+import { orderVocabItems, VocabCombobox, type VocabItem } from "./VocabCombobox";
 import { cn } from "@/lib/utils";
 
 interface Props {
@@ -20,11 +30,15 @@ interface Props {
   convertFileSrc: (path: string) => string;
 }
 
-export function ResultRow({ row, index, state, actions, convertFileSrc }: Props) {
+export function ResultRowBase({ row, index, state, actions, convertFileSrc }: Props) {
   const st = _ST[row.status || "queued"] || _ST.queued;
   // Pipeline position for an in-flight run (absent until Rust's first stage
-  // event lands); rendered beside the processing label on the strip below.
+  // event lands); rendered as the node-labelled counter beside the spinner on
+  // the strip below. `stage` names the run node the counter sits on — resolved
+  // through the same names the Pipeline tab's node titles use; an unknown id
+  // (untrusted payload) falls back to the bare counter.
   const progress = state.catalogueProgress[row.uid];
+  const stageName = progress ? (NODE_NAMES as Record<string, string>)[progress.stage] : undefined;
   const expanded = !!state.expandedRows[row.uid];
 
   // Track asset-protocol load failures so a blocked/missing image falls back to
@@ -37,15 +51,9 @@ export function ResultRow({ row, index, state, actions, convertFileSrc }: Props)
   // True while this row's delete confirmation is open: the row tints so the
   // user can still tell which record they're deciding about behind the dialog.
   // deleteRow resolves exactly when the dialog closes (either answer).
-  const [confirmingDelete, setConfirmingDelete] = useState(false);
-  const handleDelete = async () => {
-    setConfirmingDelete(true);
-    try {
-      await actions.deleteRow(row.uid);
-    } finally {
-      setConfirmingDelete(false);
-    }
-  };
+  const { confirming: confirmingUid, run: runConfirming } = useConfirmingTarget<string>();
+  const confirmingDelete = confirmingUid === row.uid;
+  const handleDelete = () => runConfirming(row.uid, () => actions.deleteRow(row.uid));
 
   // Source Record shows every configured column, in configured order — an
   // em-dash marks a cell that is empty in this row's sheet (records are
@@ -57,7 +65,7 @@ export function ResultRow({ row, index, state, actions, convertFileSrc }: Props)
   // (recordValueFor).
   const record = row.record ?? {};
   const afs = state.settings.artefactFields || [];
-  const imageIdx = afs.findIndex((f) => isImageRoleName(f.name));
+  const imageIdx = afs.findIndex((f) => f.role === "image");
   const sourceFields = afs
     .filter((_, i) => i !== imageIdx)
     .map((f) => ({ key: f.name || "Untitled column", value: recordValueFor(record, f.name), forAI: f.includeForAI }));
@@ -83,23 +91,35 @@ export function ResultRow({ row, index, state, actions, convertFileSrc }: Props)
       <div
         onClick={() => actions.toggleRow(row.uid)}
         className={cn(
-          "grid min-w-0 cursor-pointer grid-cols-[80px_1fr] items-center overflow-hidden px-5 py-2.5",
+          "relative grid min-w-0 cursor-pointer grid-cols-[80px_1fr] items-center overflow-hidden px-5 py-2.5",
           // Zebra: tint every 2nd visible row (per group, aligned with S/N) so
           // the eye can track across the wide row. The delete-confirmation
           // tint paints the whole row beneath, so the stripe yields to it.
-          !confirmingDelete && index % 2 === 0 && "bg-muted/50"
+          !confirmingDelete && rowShade(index - 1)
         )}
       >
+        {/* In-flight shimmer sweep (the sanctioned keyframe), matching the
+            Pipeline tab's active-node overlay. */}
+        {row.status === "processing" && (
+          <div className="animate-shimmer pointer-events-none absolute inset-0 bg-gradient-to-r from-transparent via-primary/15 to-transparent bg-[length:200%_100%]" />
+        )}
         <span className="text-muted-foreground truncate text-sm">{index}</span>
-        <div className="flex items-center gap-1.25">
-          <span
-            className={cn("size-1.5 rounded-full", row.status === "processing" && "animate-pulse")}
-            style={{ background: st.clr }}
-          />
-          <span className="text-muted-foreground text-[13px]">{st.label}</span>
+        <div className="flex items-center gap-1">
+          {/* In-flight cue shared with the Pipeline tab's active node: the
+              spinner stands in for the status label — the counter below names
+              the current phase. */}
+          {row.status === "processing" ? (
+            <Loader2 className="size-3.5 animate-spin text-warning" />
+          ) : (
+            <>
+              <span className="size-1.5 rounded-full" style={{ background: st.clr }} />
+              <span className="text-muted-foreground text-[13px]">{st.label}</span>
+            </>
+          )}
           {row.status === "processing" && progress && (
             <span className="text-muted-foreground text-[11px] tabular-nums">
               · {progress.step}/{progress.total}
+              {stageName ? ` ${stageName}` : ""}
             </span>
           )}
           <span className="ml-auto flex items-center">
@@ -117,10 +137,10 @@ export function ResultRow({ row, index, state, actions, convertFileSrc }: Props)
             )}
             <Button
               onClick={(e) => { e.stopPropagation(); void handleDelete(); }}
-              variant="ghost"
+              variant="ghostDestructive"
               size="icon-xs"
               aria-label="Delete record"
-              className={cn("text-muted-foreground hover:text-destructive mr-0.5", confirmingDelete && "text-destructive")}
+              className={cn("mr-0.5", confirmingDelete && "text-destructive")}
             >
               <Trash2 className="size-3" />
             </Button>
@@ -132,17 +152,18 @@ export function ResultRow({ row, index, state, actions, convertFileSrc }: Props)
       {expanded && (
         <div className="bg-muted/30 border-l-primary/30 border-border/60 animate-in fade-in border-t border-l-[3px] duration-150">
           {/* Status bars — informational only; the collapsed strip above owns
-              the in-flight signal (dot + label + stage counter), so there is
-              deliberately no processing bar here. The `done` case has no bar
-              either (it renders the Catalogue Fields editor further below). */}
+              the in-flight signal (spinner + node-labelled counter), so there
+              is deliberately no processing bar here. The `done` case has no
+              bar either (it renders the Catalogue Fields editor further
+              below). */}
           {row.status === "queued" && (
-            <div className="text-muted-foreground px-4.5 py-3.5 text-sm">Queued</div>
+            <div className="text-muted-foreground px-4 py-3.5 text-sm">Queued</div>
           )}
           {row.status === "cancelled" && (
-            <div className="text-muted-foreground px-4.5 py-3.5 text-sm">Cancelled</div>
+            <div className="text-muted-foreground px-4 py-3.5 text-sm">Cancelled</div>
           )}
           {row.status === "error" && (
-            <div className="text-destructive flex items-center gap-2 px-4.5 py-3.5 text-sm">
+            <div className="text-destructive flex items-center gap-2 px-4 py-3.5 text-sm">
               <XCircle className="size-3.5" />
               <span>Processing failed — check Logs Viewer</span>
             </div>
@@ -152,24 +173,29 @@ export function ResultRow({ row, index, state, actions, convertFileSrc }: Props)
               --src-label-w / --img-pane-w vars (persisted; see defaults.ts). */}
           <div className="border-border/60 relative grid grid-cols-[1fr_var(--img-pane-w)] border-b">
             <div className="border-border/60 p-3 pr-4.5 border-r">
-              <div className="text-muted-foreground mb-2 text-[11px] font-semibold uppercase tracking-[0.12em]">Source Record</div>
-              {sourceFields.map((sf) => (
-                <div key={sf.key} className="border-border/60 grid grid-cols-[var(--src-label-w)_1fr] gap-1.5 border-b py-1">
-                  <span className="text-muted-foreground flex min-w-0 items-center gap-1.25 pt-0.25 text-[11px] uppercase tracking-[0.05em]">
-                    <span className="truncate" title={sf.key}>{sf.key}</span>
-                    {!sf.forAI && (
-                      <Badge variant="secondary" title="Not sent to AI" className="flex shrink-0 select-none items-center gap-1 px-1.5 text-[10px] font-normal normal-case tracking-[0.04em]">
-                        <X className="size-2.5" />
-                        <span>AI</span>
-                      </Badge>
-                    )}
-                  </span>
-                  <span className={cn("text-sm [overflow-wrap:anywhere] [word-break:break-word]", sf.value ? "text-foreground" : "text-muted-foreground")}>{sf.value || "—"}</span>
-                </div>
-              ))}
+              <SectionLabel compact className="mb-2">Source Record</SectionLabel>
+              <KeyValueTable
+                bordered
+                labelWidth="w-(--src-label-w)"
+                labelClassName="pt-1.5 text-[11px] uppercase tracking-[0.05em]"
+                valueClassName="text-sm"
+                entries={sourceFields.map((sf) => ({
+                  key: sf.key,
+                  label: sf.key,
+                  labelSuffix: !sf.forAI && (
+                    <Badge variant="secondary" title="Not sent to AI" className="flex shrink-0 select-none items-center gap-1 px-1.5 text-[10px] font-normal normal-case tracking-[0.04em]">
+                      <X className="size-2.5" />
+                      <span>AI</span>
+                    </Badge>
+                  ),
+                  value: (
+                    <span className={sf.value ? "text-foreground" : "text-muted-foreground"}>{sf.value || "—"}</span>
+                  ),
+                }))}
+              />
             </div>
             <div className="flex flex-col gap-1.5 p-3">
-              <div className="text-muted-foreground text-[11px] font-semibold uppercase tracking-[0.12em]">Image</div>
+              <SectionLabel compact>Image</SectionLabel>
               {row.imagePath && !imgFailed ? (
                 <button
                   type="button"
@@ -185,7 +211,7 @@ export function ResultRow({ row, index, state, actions, convertFileSrc }: Props)
                   />
                 </button>
               ) : (
-                <div className="bg-muted text-muted-foreground flex min-h-22.5 flex-col items-center justify-center gap-1.25 rounded-md border p-2.5">
+                <div className="bg-muted text-muted-foreground flex min-h-22 flex-col items-center justify-center gap-1 rounded-md border p-2.5">
                   <ImageIcon className="size-5" />
                   <span className="text-center text-[11px] leading-tight [word-break:break-all]">no image</span>
                 </div>
@@ -198,7 +224,7 @@ export function ResultRow({ row, index, state, actions, convertFileSrc }: Props)
             <div
               onMouseDown={actions.onSourceLabelResizeStart}
               title="Drag to resize the column names"
-              className="absolute inset-y-0 z-10 flex w-2 -translate-x-1/2 cursor-col-resize items-start justify-center hover:bg-primary/10"
+              className="absolute inset-y-0 z-0 flex w-2 -translate-x-1/2 cursor-col-resize items-start justify-center hover:bg-primary/10"
               style={{ left: "calc(0.75rem + var(--src-label-w) + 3px)" }}
             >
               <div className="bg-border mt-2.5 h-6 w-0.5 rounded-full" />
@@ -206,7 +232,7 @@ export function ResultRow({ row, index, state, actions, convertFileSrc }: Props)
             <div
               onMouseDown={actions.onImagePaneResizeStart}
               title="Drag to resize the image pane"
-              className="absolute inset-y-0 z-10 flex w-2 -translate-x-1/2 cursor-col-resize items-start justify-center hover:bg-primary/10"
+              className="absolute inset-y-0 z-0 flex w-2 -translate-x-1/2 cursor-col-resize items-start justify-center hover:bg-primary/10"
               style={{ left: "calc(100% - var(--img-pane-w))" }}
             >
               <div className="bg-border mt-2.5 h-6 w-0.5 rounded-full" />
@@ -234,17 +260,17 @@ export function ResultRow({ row, index, state, actions, convertFileSrc }: Props)
 function CatalogueFields({ row, state, actions }: { row: ArtefactRow; state: AppState; actions: AppActions }) {
   const activeProvName = state.settings.providers.find((p) => p.id === state.settings.activeProvider)?.name || "AI";
   return (
-    <div className="flex flex-col gap-3 px-4.5 py-3.5">
-      <div className="text-muted-foreground flex items-center justify-between text-[11px] font-semibold uppercase tracking-[0.12em]">
+    <div className="flex flex-col gap-3 px-4 py-3.5">
+      <SectionLabel compact className="flex items-center justify-between">
         <span>Catalogue Fields</span>
         <div className="flex items-center gap-1 normal-case tracking-normal">
           <Zap className="size-3 text-primary" />
           <span className="text-muted-foreground text-[11px] font-normal">{activeProvName}</span>
         </div>
-      </div>
+      </SectionLabel>
       {state.settings.fields.map((f) => {
         const key = `${row.uid}_${f.id}`;
-        const aiSugs = ((state.aiResults[row.uid] || {})[f.name] || []).slice().sort((a, b) => (b.similarity ?? -1) - (a.similarity ?? -1));
+        const aiSugs = ((state.aiResults[row.uid] || {})[f.name] || []).slice().sort(bySimilarityDesc((s) => s.similarity ?? null));
         const sel = state.fieldSelections[key];
         return (
           <FieldControl
@@ -253,8 +279,6 @@ function CatalogueFields({ row, state, actions }: { row: ArtefactRow; state: App
             fieldKey={key}
             aiSugs={aiSugs}
             sel={sel}
-            open={!!state.fieldDropdownOpen[key]}
-            search={state.fieldDropdownSearch[key] || ""}
             state={state}
             actions={actions}
           />
@@ -282,28 +306,73 @@ interface FieldControlProps {
   fieldKey: string;
   aiSugs: import("../../app/types").AiSuggestion[];
   sel: import("../../app/types").FieldSelection | undefined;
-  open: boolean;
-  search: string;
   state: AppState;
   actions: AppActions;
 }
 
-function FieldControl({ field, fieldKey, aiSugs, sel, open, search, state, actions }: FieldControlProps) {
-  const srch = search.toLowerCase();
+/** How long the picker waits for typing to settle before re-querying the
+ *  source tables; the client-side filter keeps the visible list current in
+ *  the gap. */
+const SEARCH_DEBOUNCE_MS = 150;
+
+function FieldControl({ field, fieldKey, aiSugs, sel, state, actions }: FieldControlProps) {
   // Multi-component fields (maxComponents ≠ 1) accumulate picks; single-pick
-  // fields replace the selection and close the dropdown on pick.
+  // fields replace the selection and close the popover on pick.
   const multi = field.maxComponents !== 1;
+  const isVocab = field.type === "vocab";
 
-  // Warm the term cache for this field's sources as soon as its dropdown is
-  // opened — a defensive fallback for the app-load prefetch in actions.ts
-  // (e.g. a source that just finished syncing on another tab). No-ops for
-  // sources already cached or mid-fetch.
+  // Popover open + search are this picker's own state — no global dispatch
+  // per keystroke or open/close; the combobox owns the interaction and this
+  // component feeds it from the bounded per-source fetch below.
+  const [open, setOpen] = useState(false);
+  const [search, setSearch] = useState("");
+
+  // The picker asks Rust for a bounded window per attached source — the
+  // earliest terms while the search is empty, the matches as it narrows —
+  // so a whole vocabulary never ships into the renderer. This list is one
+  // picker's ephemeral view (local state, not app state), refetched on
+  // open and on a debounced query change; the client-side filter covers the
+  // gap a keystroke leaves before the debounce lands.
+  const debouncedSearch = useDebouncedValue(open && isVocab ? search : "", SEARCH_DEBOUNCE_MS);
+  const [vocabTerms, setVocabTerms] = useState<{ term: string; label: string; listName: string }[]>([]);
+  const [loading, setLoading] = useState(false);
+  // Labels seen in any fetched window, keyed by lowercased term — a pick's
+  // trigger label survives later refetches and window bounds.
+  const labelsRef = useRef(new Map<string, string>());
+
   useEffect(() => {
-    if (!open || field.type !== "vocab") return;
-    for (const sid of field.vocabSources || []) void actions.ensureVocabTermsLoaded(sid);
-  }, [open, field.type, field.vocabSources, actions]);
+    if (!open || !isVocab) return;
+    let cancelled = false;
+    setLoading(true);
+    void (async () => {
+      try {
+        const perSource = await Promise.all(
+          (field.vocabSources || []).map(async (sid) => {
+            const vs = state.settings.vocabSources.find((v) => v.id === sid);
+            if (!vs) return [];
+            const entries = await searchVocabTerms(sid, debouncedSearch, PICKER_WINDOW);
+            const labelCol = labelField(vs);
+            const listName = displayName(vs);
+            return entries.map((entry) => {
+              const label = termLabel(entry, labelCol);
+              labelsRef.current.set(entry.term.toLowerCase(), label);
+              return { term: entry.term, label, listName };
+            });
+          }),
+        );
+        if (!cancelled) setVocabTerms(perSource.flat());
+      } catch (e) {
+        console.error("[artefact] vocab term search failed:", e);
+        if (!cancelled) setVocabTerms([]);
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [open, isVocab, field.vocabSources, debouncedSearch, state.settings.vocabSources]);
 
-  const vocabTerms = field.type === "vocab" ? vterms(field, state.settings.vocabSources, state.vocabTermCache) : [];
   // Keyed by the hint-stripped AI value so a suggestion the model returned
   // with its shortlist hint still intact (e.g. "Ceram (Thesaurus: Getty TGN)")
   // matches the bare vocab term ("Ceram") instead of missing it.
@@ -318,14 +387,14 @@ function FieldControl({ field, fieldKey, aiSugs, sel, open, search, state, actio
   }
 
   const matchedAiLower = new Set<string>();
-  const vocabItems = vocabTerms.map((vt) => {
+  const vocabItems: VocabItem[] = vocabTerms.map((vt) => {
     const lower = vt.term.toLowerCase();
     const ai = aiByLower.get(lower);
     if (ai) matchedAiLower.add(lower);
     return {
       value: vt.term,
       label: vt.label,
-      badge: vt.badge,
+      listName: vt.listName,
       aiSimilarity: ai ? ai.similarity ?? null : null,
       kind: ai ? ai.kind ?? null : null,
       selected: selectedValues.has(lower),
@@ -338,14 +407,14 @@ function FieldControl({ field, fieldKey, aiSugs, sel, open, search, state, actio
   // or the AI answered outside the list) still get their own row. Cleaned of
   // any hint suffix too, so a stray leftover hint never shows up raw or gets
   // stored if picked.
-  const aiOnlyItems = aiSugs
+  const aiOnlyItems: VocabItem[] = aiSugs
     .filter((s) => !matchedAiLower.has(stripHintSuffix(s.value).toLowerCase()))
     .map((s) => {
       const cleaned = stripHintSuffix(s.value);
       return {
         value: cleaned,
         label: cleaned,
-        badge: null as string | null,
+        listName: "AI",
         aiSimilarity: s.similarity ?? null,
         kind: s.kind ?? null,
         selected: selectedValues.has(cleaned.toLowerCase()),
@@ -353,206 +422,118 @@ function FieldControl({ field, fieldKey, aiSugs, sel, open, search, state, actio
       };
     });
 
-  const allItems = [...vocabItems, ...aiOnlyItems];
-  const items = allItems
-    .filter((it) => !srch || it.value.toLowerCase().includes(srch))
-    .sort((a, b) => {
-      if (a.aiSimilarity != null && b.aiSimilarity != null) return b.aiSimilarity - a.aiSimilarity;
-      if (a.aiSimilarity != null) return -1;
-      if (b.aiSimilarity != null) return 1;
-      return a.value.localeCompare(b.value);
-    });
+  const allItems = orderVocabItems([...vocabItems, ...aiOnlyItems]);
 
-  const hasExact = items.some((i) => i.value.toLowerCase() === search.toLowerCase());
-  const showUseTyped = search.trim().length > 0 && !hasExact;
-  // Resolve the single selected value's label/badge (unfiltered by search) so
-  // the collapsed trigger can mirror the same label+badge layout as the open
-  // list, instead of the bare raw term. Multi-select shows the "N selected"
-  // count badge instead — no single term's label/badge applies there.
-  const selectedEntry = sel && sel.values.length === 1
-    ? allItems.find((i) => i.value.toLowerCase() === stripHintSuffix(sel.value).toLowerCase())
-    : undefined;
-  const selBadge = sel
-    ? sel.values.length > 1
-      ? `${sel.values.length} selected`
-      : sel.source === "ai"
-        ? sel.similarity
-          ? `${Math.round(sel.similarity * 100)}% match`
-          : "AI"
-        : sel.source === "manual"
-          ? "Custom"
-          : sel.listName || "Vocab"
-    : "";
+  // Resolve the single selected value's label (unfiltered by search) so the
+  // collapsed trigger mirrors the open list's label layout instead of the
+  // bare raw term. Multi-select shows the "N selected" count badge instead —
+  // no single term's label applies there. A value outside the current window
+  // falls back to a label learned from an earlier fetch, then to one exact
+  // lookup, then to the raw value.
+  const [exactLabel, setExactLabel] = useState<string | null>(null);
+  const selValue = sel && sel.values.length === 1 ? stripHintSuffix(sel.value) : null;
+  const selValueLower = selValue?.toLowerCase() ?? null;
+  const selLabel = selValueLower == null
+    ? undefined
+    : (allItems.find((i) => i.value.toLowerCase() === selValueLower)?.label
+      ?? labelsRef.current.get(selValueLower)
+      ?? exactLabel
+      ?? undefined);
+  useEffect(() => {
+    // Only a vocab selection no local source can label needs the lookup; any
+    // selection change re-runs this, resetting the previous lookup's result.
+    setExactLabel(null);
+    if (!isVocab || selValue == null || selLabel != null || (field.vocabSources || []).length === 0) return;
+    let cancelled = false;
+    void (async () => {
+      for (const sid of field.vocabSources || []) {
+        const vs = state.settings.vocabSources.find((v) => v.id === sid);
+        if (!vs) continue;
+        try {
+          const entries = await searchVocabTerms(sid, selValue, 1);
+          const hit = entries.find((e) => e.term.toLowerCase() === selValue.toLowerCase());
+          if (hit) {
+            const label = termLabel(hit, labelField(vs));
+            labelsRef.current.set(selValue.toLowerCase(), label);
+            if (!cancelled) setExactLabel(label);
+            return;
+          }
+        } catch {
+          // The raw-value fallback stands.
+        }
+        if (cancelled) return;
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isVocab, selValue, selValueLower, selLabel, sel, field.vocabSources, state.settings.vocabSources]);
 
   return (
     <div>
-      <div className="text-muted-foreground mb-1.25 flex items-center gap-1.5 text-[11px] uppercase tracking-[0.08em]">
+      <SectionLabel className="mb-1 flex items-center gap-1.5 text-[11px]">
         <span>{field.name}</span>
         <Badge variant="secondary" className="text-[11px] italic normal-case tracking-normal">
           {field.type === "vocab" ? (multi ? "Controlled Vocab · Multi" : "Controlled Vocab") : "Open-ended"}
         </Badge>
-      </div>
+      </SectionLabel>
 
       {field.type === "open" ? (
-        <div className="flex flex-col gap-1.25">
-          <Textarea
-            value={sel ? sel.value : aiSugs[0]?.value || ""}
-            onChange={(e) => actions.setOpenFieldValue(fieldKey, e.target.value)}
-            rows={3}
-            className="min-h-15 text-sm leading-relaxed"
-          />
-        </div>
+        <Textarea
+          value={sel ? sel.value : aiSugs[0]?.value || ""}
+          onChange={(e) => actions.setOpenFieldValue(fieldKey, e.target.value)}
+          rows={3}
+          className="min-h-15 text-sm leading-relaxed"
+        />
       ) : (
-        <div onClick={(e) => e.stopPropagation()} className="flex flex-col">
-          <button
-            type="button"
-            onClick={() => actions.onTriggerClick(fieldKey)}
-            className={cn(
-              "bg-input hover:border-primary/40 flex items-center gap-2 rounded-md border px-2.5 py-1.75 text-left transition-colors",
-              open ? "rounded-b-none" : "",
-              sel && "bg-primary/10 border-primary/30"
-            )}
-          >
-            {selectedEntry ? (
-              <span className="text-primary flex flex-1 min-w-0 items-center gap-1.5 text-sm">
-                <span className="truncate">{selectedEntry.label}</span>
-                {selectedEntry.badge && (
-                  <Badge variant="secondary" className="shrink-0 text-[10px] font-normal tracking-[0.04em]">{selectedEntry.badge}</Badge>
-                )}
-              </span>
-            ) : (
-              <span className={cn("flex-1 truncate text-sm", sel ? "text-primary" : "text-muted-foreground")}>
-                {sel ? sel.value : "Select or search…"}
-              </span>
-            )}
-            {sel && (
-              <span className="bg-primary/10 text-primary ml-1 shrink-0 rounded-sm px-1.5 py-px text-[11px] whitespace-nowrap">{selBadge}</span>
-            )}
-            {open ? <ChevronUp className="size-3 text-primary" /> : <ChevronDown className="text-muted-foreground size-3" />}
-          </button>
-          {open && (
-            <DropdownBody
-              fieldKey={fieldKey}
-              search={search}
-              items={items}
-              kindShades={kindShades}
-              showUseTyped={showUseTyped}
-              hasSelection={!!sel}
-              multi={multi}
-              actions={actions}
-            />
-          )}
-        </div>
+        <VocabCombobox
+          open={open}
+          onOpenChange={setOpen}
+          search={search}
+          onSearchChange={setSearch}
+          items={allItems}
+          kindShades={kindShades}
+          loading={loading}
+          sel={sel}
+          selLabel={selLabel}
+          hasSelection={!!sel}
+          multi={multi}
+          onClear={() => actions.clearField(fieldKey)}
+          onUseTyped={(value) => actions.toggleFieldValue(fieldKey, value, "manual", "", null, multi)}
+        />
       )}
     </div>
   );
 }
 
-interface DropdownItem {
-  value: string;
-  /** Primary display text — the source's configured label column, or the
-   *  bare term when unset. */
-  label: string;
-  /** Secondary badge chip text — the source's configured badge column, or
-   *  `null` to show no badge. */
-  badge: string | null;
-  aiSimilarity: number | null;
-  /** The component group's phrase this suggestion came from, or `null` for
-   *  rows without an AI suggestion — drives the per-kind row shading. */
-  kind: string | null;
-  selected: boolean;
-  onPick: () => void;
-}
-
-interface DropdownBodyProps {
-  fieldKey: string;
-  search: string;
-  items: DropdownItem[];
-  /** Kind phrase → shade index (first-appearance order across the field's
-   *  full suggestion list, built by FieldControl). */
-  kindShades: Map<string, number>;
-  showUseTyped: boolean;
-  hasSelection: boolean;
-  /** False for single-pick fields: a typed value replaces the selection. */
-  multi: boolean;
-  actions: AppActions;
-}
-
-/** Hue step between consecutive kinds: the golden angle maximizes hue
- *  separation, so shades never repeat for any practical component count. */
-const KIND_HUE_STEP = 137.5;
-
-function kindShade(shadeIndex: number): string {
-  return `hsla(${(shadeIndex * KIND_HUE_STEP) % 360}, 65%, 55%, 0.16)`;
-}
-
-function DropdownBody({ fieldKey, search, items, kindShades, showUseTyped, hasSelection, multi, actions }: DropdownBodyProps) {
-  // Controlled directly by the store-propagated `search` value: typing dispatches
-  // setFieldSearch, which flows back as `search`. A controlled input keeps focus
-  // across re-renders without a local-state mirror.
-  return (
-    <div className="bg-card rounded-b-md border border-t-0 overflow-hidden">
-      <div className="border-border/60 border-b p-1.5">
-        <div className="bg-input focus-within:ring-ring/20 flex items-center rounded">
-          <Search className="text-muted-foreground ml-2 size-3" />
-          <input
-            value={search}
-            onChange={(e) => actions.setFieldSearch(fieldKey, e.target.value)}
-            placeholder="Search…"
-            autoFocus
-            className="text-foreground w-full border-0 bg-transparent px-2 py-1.25 text-sm outline-none"
-          />
-        </div>
-      </div>
-      <div className="max-h-50 overflow-y-auto">
-        {items.map((it, i) => {
-          // Kind tint (data-driven colour — the sanctioned inline-style case):
-          // a kind's pick and alternates share one shade; unshaded rows keep
-          // the selected background. The tooltip names the group.
-          const shadeIndex = it.kind != null ? kindShades.get(it.kind) : undefined;
-          const shade = shadeIndex != null ? kindShade(shadeIndex) : undefined;
-          return (
-            <div
-              key={i}
-              onClick={it.onPick}
-              title={it.kind ?? undefined}
-              style={shade != null ? { backgroundColor: shade } : undefined}
-              className={cn("border-border/60 flex cursor-pointer items-center gap-2 border-b px-2.5 py-1.75", shade == null && it.selected && "bg-primary/5")}
-            >
-              <span className="flex size-3.5 shrink-0 items-center justify-center">
-                {it.selected && <Check className="text-primary size-3" />}
-              </span>
-              <span className="flex flex-1 min-w-0 items-center gap-1.5 text-sm">
-                <span className="truncate">{it.label}</span>
-                {it.badge && (
-                  <Badge variant="secondary" className="shrink-0 text-[10px] font-normal tracking-[0.04em]">{it.badge}</Badge>
-                )}
-              </span>
-              {it.aiSimilarity != null && (
-                <>
-                  <div className="bg-border h-0.5 w-9 shrink-0 overflow-hidden rounded-full">
-                    <div className="bg-primary h-full rounded-full" style={{ width: Math.round(it.aiSimilarity * 100) + "%" }} />
-                  </div>
-                  <span className="text-muted-foreground w-14.5 shrink-0 text-right text-[11px]">{Math.round(it.aiSimilarity * 100)}% match</span>
-                </>
-              )}
-            </div>
-          );
-        })}
-        {showUseTyped && (
-          <div onClick={() => actions.toggleFieldValue(fieldKey, search.trim(), "manual", "", null, multi)} className="border-border/60 text-primary flex cursor-pointer items-center gap-1.5 border-b px-2.5 py-1.75 text-sm">
-            <Plus className="size-3" /><span>Use &quot;{search.trim()}&quot;</span>
-          </div>
-        )}
-        {items.length === 0 && !showUseTyped && (
-          <div className="text-muted-foreground px-2.5 py-3 text-center text-sm italic">No results</div>
-        )}
-      </div>
-      {hasSelection && (
-        <div onClick={() => actions.clearField(fieldKey)} className="border-border/60 text-muted-foreground flex cursor-pointer items-center gap-1.25 border-t px-2.5 py-1.5 text-[13px]">
-          <X className="size-2.5" /><span>Clear selection</span>
-        </div>
-      )}
-    </div>
-  );
-}
+/** Memo gate: a dispatch re-renders only the rows whose own data moved, not
+ *  every row of every group (the per-row-completion render storm). `state`
+ *  changes identity on every dispatch, so it is compared slice by slice —
+ *  the row's own entries plus, for the per-field maps, only this row's
+ *  `uid_<fieldId>` keys. `actions` is deliberately excluded (the
+ *  VocabFileTable precedent): its methods are stable useCallbacks, so
+ *  ignoring the wrapper's identity never risks a stale closure. */
+export const ResultRow = memo(
+  ResultRowBase,
+  (prev, next) => {
+    const uid = next.row.uid;
+    if (
+      prev.row !== next.row ||
+      prev.index !== next.index ||
+      prev.convertFileSrc !== next.convertFileSrc ||
+      prev.state.settings !== next.state.settings ||
+      prev.state.catalogueProgress[uid] !== next.state.catalogueProgress[uid] ||
+      prev.state.expandedRows[uid] !== next.state.expandedRows[uid] ||
+      prev.state.aiResults[uid] !== next.state.aiResults[uid]
+    ) {
+      return false;
+    }
+    for (const f of next.state.settings.fields) {
+      const key = `${uid}_${f.id}`;
+      if (prev.state.fieldSelections[key] !== next.state.fieldSelections[key]) {
+        return false;
+      }
+    }
+    return true;
+  },
+);

@@ -36,17 +36,14 @@ export interface ParsedArtefactFile {
   sheetRowToDataRow: number[];
 }
 
-/** Canonical name of the image role column, matched against configured field
- *  names (case-insensitive) by isImageRoleName. This is the *only* role the
- *  parser still resolves — id/title/category used to be resolved here too, but
- *  with those structured fields dropped from `ArtefactRow`, the search filter
- *  and export both read `record` directly. */
+/** Legacy name-based image role ("Image"/"Images", case-insensitive) — kept
+ *  solely for the one-time settings migration in lib/store.ts that designates
+ *  the image column's `role: "image"`. Parsing and every other consumer read
+ *  the role from the configured column, never the name. */
 const IMAGE_NAME_RE = /^images?$/;
 
-/** Whether a configured column name is the image role ("Image"/"Images",
- *  case-insensitive). The image column is claimed at parse time: its bytes are
- *  extracted and attached to the row, and its cell text never enters the
- *  record — so display and export treat it as an image, not a value column. */
+/** Whether a configured column name is the legacy image role ("Image"/
+ *  "Images", case-insensitive). Migration-only — see the doc above. */
 export function isImageRoleName(name: string): boolean {
   return IMAGE_NAME_RE.test(name.trim().toLowerCase());
 }
@@ -146,7 +143,14 @@ export async function parseArtefactFile(file: File, settings: Settings): Promise
   // 1-based by column; index 0 unused. 0 imageColIndex = no image column.
   const colKeys: (string | null)[] = [];
   let imageColIndex = 0;
-  const imageField = afFields.find((f) => isImageRoleName(f.name));
+  // The image column is the configured column carrying `role: "image"` — a
+  // purpose designation, not a name match (see ArtefactField.role). Its
+  // header/name is matched like any other column, so it must resolve in the
+  // sheet for the import to proceed (the gate below).
+  const imageField = afFields.find((f) => f.role === "image");
+  if (!imageField) {
+    columnProblems.push("No image column configured — the Artefact File settings must designate exactly one image column.");
+  }
 
   // Column Letter bindings first — they claim their columns positionally.
   const bound = new Map<number, string>();
@@ -191,6 +195,17 @@ export async function parseArtefactFile(file: File, settings: Settings): Promise
     colKeys[idx + 1] = headers[idx];
     if (f === imageField) imageColIndex = idx + 1;
   }
+
+  // Import gate: the image column is mandatory — the photo is a hard input to
+  // artefact analysis (a row without one fails later, naming the header), so a
+  // sheet where the image column doesn't resolve is rejected up front with a
+  // named error instead of quietly parsing as a photo-less file.
+  if (imageField && imageColIndex === 0) {
+    missingColumns.splice(missingColumns.indexOf(imageField.name), 1);
+    columnProblems.push(
+      `The image column's header ("${imageField.name}") is not in the sheet. Add that header, or change the image column's name in settings.`,
+    );
+  }
   const imageKey = imageColIndex > 0 ? colKeys[imageColIndex] : null;
   for (let c = 1; c <= headers.length; c++) {
     if (!colKeys[c]) colKeys[c] = headers[c - 1] || null;
@@ -198,8 +213,7 @@ export async function parseArtefactFile(file: File, settings: Settings): Promise
 
   // Read data rows (row 2 onward) into array-of-objects keyed by the column's
   // record key. ExcelJS returns empty cells as null; we omit them from the
-  // object so the record stays sparse, matching the previous SheetJS `defval: ""` behaviour
-  // only for non-empty cells.
+  // object so the record stays sparse (types.ts documents the sparse record).
   //
   // ExcelJS's `ws.rowCount` tracks the last *touched* row (formatting, merged
   // ranges, stale <dimension>), not the last row with data, so the loop must

@@ -9,18 +9,30 @@
 // flag — and every tab's own per-row dirty badge is id-keyed too, so a
 // positional comparison could flag the tab dirty with no row to show it on.
 
-import type { AppState } from "./state";
+import { normalizeArtefactField } from "./defaults";
+import { EMBEDDING_PROVIDER_AUTHORED_KEYS, embeddingProviderDraftEntry, PROVIDER_AUTHORED_KEYS, providerDraftEntry, type AppState } from "./state";
 import type { SettingsTab } from "./types";
 
-/** True when two values differ, treating equal-length arrays of primitives as
- *  equal when their elements match positionally (so `vocabSources`/`modelOptions`
- *  compare by content, not by reference). */
+/** True when two values differ. Arrays compare element-wise: primitives by
+ *  identity (as before), plain objects structurally — draft rows hold clones
+ *  of nested lists like `formFields`, so a saved card must compare equal to
+ *  its persisted copy by content, not by reference. */
 function valueDiffers(a: unknown, b: unknown): boolean {
   if (Array.isArray(a) && Array.isArray(b)) {
     if (a.length !== b.length) return true;
-    return a.some((x, i) => x !== b[i]);
+    return a.some((x, i) => valueDiffers(x, b[i]));
+  }
+  if (isPlainObject(a) && isPlainObject(b)) {
+    const aKeys = Object.keys(a);
+    const bKeys = Object.keys(b);
+    if (aKeys.length !== bKeys.length) return true;
+    return aKeys.some((k) => valueDiffers(a[k], b[k]));
   }
   return a !== b;
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
 /** True when two items differ on any of the given keys. `keys` defaults to
@@ -30,6 +42,18 @@ export function fieldsDiffer<T>(a: T, b: T, keys?: readonly (keyof T)[]): boolea
   const ar = a as unknown as Record<keyof T, unknown>;
   const br = b as unknown as Record<keyof T, unknown>;
   return ks.some((k) => valueDiffers(ar[k], br[k]));
+}
+
+/** True when one card-list row is unsaved — the rule behind every Unsaved
+ *  badge: the tab's draft is in play (`draftOpen`) and the row is either
+ *  newly added (no persisted counterpart) or its current entry differs from
+ *  the persisted one. `current` (draft view) and `saved` (persisted) may be
+ *  different types where the domain maps one into the other (provider draft
+ *  entries); `differs` carries that mapping and which keys compare. This owns
+ *  the rule itself, so the tabs can't drift apart on when a row counts as
+ *  dirty. Per-row twin of `isTabDirty`. */
+export function rowDirty<D, S>(draftOpen: boolean, current: D, saved: S | undefined, differs: (a: D, b: S) => boolean): boolean {
+  return draftOpen && (!saved || differs(current, saved));
 }
 
 /** True when the two lists differ, keyed by `idKey` (a reorder is NOT dirty).
@@ -59,13 +83,16 @@ export function isTabDirty(state: AppState, tab: SettingsTab): boolean {
     case "fields": {
       const d = state.fieldDraft;
       if (!d) return false;
+      // Partition preamble is draft-buffered like the artefact tab's system
+      // instruction.
+      if ((d.partitionSystemPromptInstruction ?? "") !== (settings.partitionSystemPromptInstruction ?? "")) return true;
       // Id-keyed, not positional: reorderFields persists immediately (mirrors
       // reorderVocab/reorderAF below), so a pending reorder never exists here —
       // comparing by position would flag the tab dirty whenever the draft and
       // settings arrays are momentarily out of step in order (e.g. across the
       // save round-trip) even though no row actually differs, and no per-row
       // badge would reflect it since CataloguingFieldsTab's own dirty check is id-keyed.
-      return differById(d.fields, settings.fields, "id", ["name", "type", "layout", "prompt", "vocabSources"]);
+      return differById(d.fields, settings.fields, "id", ["name", "type", "prompt", "vocabSources"]);
     }
     case "vocab": {
       const d = state.vocabDraft;
@@ -81,30 +108,23 @@ export function isTabDirty(state: AppState, tab: SettingsTab): boolean {
       // removed, content-edited, or the active selection flipped. Both the chat
       // and embedding provider lists live on this one tab, so either draft
       // being dirty makes the tab dirty. Only user-authored fields are
-      // compared: `modelOptions`/`imageInputModels`/`connStatus`
-      // are machine-written by Test Connection into the draft alone, so they
-      // must never flag the tab (there is no tab-level save to clear them
-      // with — the per-card Save carries them across).
+      // compared (PROVIDER_AUTHORED_KEYS / EMBEDDING_PROVIDER_AUTHORED_KEYS —
+      // Test Connection's machine-written fields never flag); there is no
+      // tab-level save to clear them with, so the per-card Save carries them
+      // across.
       const d = state.providerDraft;
       const chatDirty = !!d && (differById(
         d.providers,
-        settings.providers.map((p) => ({
-          id: p.id, name: p.name, baseUrl: p.baseUrl, apiKey: p.apiKey, model: p.model,
-          apiFormat: (p.apiFormat ?? "openai"), thinking: p.thinking ?? null,
-          authHeader: p.authHeader ?? "", bodyTemplate: p.bodyTemplate ?? "",
-        })),
+        settings.providers.map(providerDraftEntry),
         "id",
-        ["name", "baseUrl", "apiKey", "model", "apiFormat", "thinking", "authHeader", "bodyTemplate"],
+        PROVIDER_AUTHORED_KEYS,
       ) || d.activeProvider !== settings.activeProvider);
       const ed = state.embProviderDraft;
       const embDirty = !!ed && (differById(
         ed.providers,
-        settings.embeddingProviders.map((p) => ({
-          id: p.id, name: p.name, baseUrl: p.baseUrl, apiKey: p.apiKey, model: p.model,
-          apiFormat: (p.apiFormat ?? "openai"),
-        })),
+        settings.embeddingProviders.map(embeddingProviderDraftEntry),
         "id",
-        ["name", "baseUrl", "apiKey", "model", "apiFormat"],
+        EMBEDDING_PROVIDER_AUTHORED_KEYS,
       ) || ed.activeProvider !== settings.activeEmbeddingProvider);
       return chatDirty || embDirty;
     }
@@ -115,8 +135,8 @@ export function isTabDirty(state: AppState, tab: SettingsTab): boolean {
       // tab's Part-1 instruction.
       if ((d.artefactAnalysisSystemPromptInstruction ?? "") !== (settings.artefactAnalysisSystemPromptInstruction ?? "")) return true;
       // Id-keyed, not positional — see the "fields" case above for why.
-      const savedFields = (settings.artefactFields || []).map((f) => ({ ...f, description: f.description ?? "", prompt: f.prompt ?? "", useColumnLetter: f.useColumnLetter ?? false, column: f.column ?? "" }));
-      const draftFields = d.artefactFields.map((f) => ({ ...f, description: f.description ?? "", prompt: f.prompt ?? "", useColumnLetter: f.useColumnLetter ?? false, column: f.column ?? "" }));
+      const savedFields = (settings.artefactFields || []).map(normalizeArtefactField);
+      const draftFields = d.artefactFields.map(normalizeArtefactField);
       return differById(draftFields, savedFields, "id", ["name", "description", "prompt", "includeForAI", "includeInExport", "useColumnLetter", "column"]);
     }
     case "about":

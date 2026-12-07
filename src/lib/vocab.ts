@@ -7,7 +7,8 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { EmbeddingProvider, VocabSourceField } from "../app/types";
+import type { EmbeddingProvider, Provider } from "../app/types";
+import { toRustEmbeddingProvider } from "./ai";
 
 /** Result of staging one file into a source: its persisted metadata plus
  *  every column detected from its header row (the user picks which one is
@@ -32,8 +33,10 @@ export interface VocabSyncEvent {
   sourceId: string;
   rowsDone: number;
   rowsTotal: number;
-  status: "syncing" | "done" | "error";
+  /** `waiting` = paused for a rate-limit retry; carries `retryInSecs`, not row counts. */
+  status: "syncing" | "waiting" | "done" | "error";
   error?: string;
+  retryInSecs?: number;
   /** Per-file breakdown of `rowsDone`/`rowsTotal`, keyed by filename. Absent
    *  on a single-file source (no extra information beyond the source totals). */
   fileProgress?: Record<string, VocabFileProgress>;
@@ -45,25 +48,65 @@ export interface VocabSyncResult {
   rowsReused: number;
   rowsDeleted: number;
   totalRows: number;
-  /** Each staged file's own raw row count from this parse, keyed by filename
-   *  — mirrored into `VocabSourceFile.rowCountLast` by the caller. */
+  /** Each staged file's own parsed row count from this pass, keyed by
+   *  filename — mirrored into `VocabSourceFile.rowCountLast` by the caller.
+   *  With the problem-row refusal, every parsed row is synced. */
   fileRowCounts: Record<string, number>;
-  /** Each file's row count as actually synced into the index (after empty-
-   *  term filtering and cross-file term dedup) — mirrored into
-   *  `VocabSourceFile.rowCountSyncedLast` by the caller. */
-  fileSyncedCounts: Record<string, number>;
 }
 
-interface RustEmbeddingProvider {
-  name: string;
-  baseUrl: string;
-  apiKey: string;
-  model: string;
-  apiFormat: string;
+/** One row of the editable table: its cells plus Rust's read-time problem
+ *  status — `""` unique, `"loser"`/`"winner"` the occurrences of a repeated
+ *  term, `"no-term"` no term value. Rust sets it to compose problem rows
+ *  first (and for the counts); the editor's tint is derived live from the
+ *  cells instead (see `deriveRowFlags`), so it can never go stale. */
+export interface VocabRow {
+  cells: string[];
+  dup: string;
 }
 
-function toRustProvider(p: EmbeddingProvider): RustEmbeddingProvider {
-  return { name: p.name, baseUrl: p.baseUrl, apiKey: p.apiKey, model: p.model, apiFormat: p.apiFormat ?? "openai" };
+/** One staged file's content for the editable table. `rows` holds every real
+ *  record (fully-blank padding is dropped by the parse rule, Rust-side)
+ *  capped by the caller's `limit`; the counters always describe every record
+ *  on disk, so over-cap files can show honest totals without holding the
+ *  full table. Duplicate records compose first, `"no-term"` records next —
+ *  problem rows always lead. */
+export interface VocabFileContents {
+  headers: string[];
+  rows: VocabRow[];
+  totalRecords: number;
+  usableRecords: number;
+  skippedRecords: number;
+  duplicateRecords: number;
+}
+
+/** The parse rule's tallies plus the written size — returned by the editor
+ *  write commands (computed Rust-side, the single authority) so the file
+ *  banner tracks the exact bytes just put on disk. */
+export interface VocabCounts {
+  totalRecords: number;
+  usableRecords: number;
+  skippedRecords: number;
+  duplicateRecords: number;
+  sizeBytes: number;
+}
+
+/** Progress/outcome of one "Enrich empty cells" run, emitted on the
+ *  "ac-vocab-enrich" event per completed chunk. */
+export interface VocabEnrichEvent {
+  enrichKey: string;
+  rowsDone: number;
+  rowsTotal: number;
+  status: "enriching" | "done" | "error";
+  error?: string;
+}
+
+/** Result of one "Enrich empty cells" run: ALL rows in input order, with only
+ *  empty target cells filled (non-empty preservation is enforced in Rust). */
+export interface VocabEnrichResult {
+  rows: string[][];
+  filledCells: number;
+  skippedRows: number;
+  warnings: string[];
 }
 
 /** Stage one uploaded file into a vocabulary source: persist its bytes beside
@@ -83,10 +126,108 @@ export async function deleteVocabSourceFiles(sourceId: string): Promise<void> {
   await invoke("delete_vocab_source", { sourceId });
 }
 
-/** Read a staged file's bytes back, for the Vocabulary Lists tab's Download button. */
-export async function downloadVocabFile(sourceId: string, filename: string): Promise<Uint8Array> {
-  const bytes = await invoke<number[]>("download_vocab_file", { sourceId, filename });
-  return new Uint8Array(bytes);
+/** Read one staged file's content for the editable table: the header row
+ *  (per the Rust header heuristic), up to `limit` data rows, ALL columns,
+ *  plus the true on-disk record count in `totalRecords`. */
+export async function readVocabFile(
+  sourceId: string,
+  filename: string,
+  termColumn: string | null,
+  limit?: number
+): Promise<VocabFileContents> {
+  return invoke<VocabFileContents>("read_vocab_file", { sourceId, filename, termColumn, limit: limit ?? null });
+}
+
+/** Overwrite one staged `.csv` with the editor's rows (header included when
+ *  the file has one). Returns the parse rule's tallies over the exact
+ *  payload written, computed Rust-side — the single authority the file
+ *  banner renders. */
+export async function writeVocabFileCsv(
+  sourceId: string,
+  filename: string,
+  rows: string[][],
+  termColumn: string | null
+): Promise<VocabCounts> {
+  return invoke<VocabCounts>("write_vocab_file_csv", { sourceId, filename, rows, termColumn });
+}
+
+/** Overwrite one staged `.xlsx` with ExcelJS-written bytes. `rows` is the
+ *  same payload the bytes were built from, carried so Rust can tally the
+ *  parse rule without re-opening the workbook. */
+export async function writeVocabFileXlsx(
+  sourceId: string,
+  filename: string,
+  bytes: Uint8Array,
+  rows: string[][],
+  termColumn: string | null
+): Promise<VocabCounts> {
+  return invoke<VocabCounts>("write_vocab_file_xlsx", {
+    sourceId,
+    filename,
+    bytes: Array.from(bytes),
+    rows,
+    termColumn,
+  });
+}
+
+/** Files with a pending debounced editor write, keyed `sourceId:filename`.
+ *  A sync must never read the staged bytes a pending write is about to
+ *  replace — `flushPendingVocabWrites` awaits them first. */
+const pendingVocabWrites = new Map<string, Promise<void>>();
+
+export function registerPendingVocabWrite(key: string, write: Promise<void>): void {
+  pendingVocabWrites.set(key, write);
+  void write.finally(() => {
+    if (pendingVocabWrites.get(key) === write) pendingVocabWrites.delete(key);
+  });
+}
+
+/** Resolve once every pending editor write has landed on disk. */
+export async function flushPendingVocabWrites(): Promise<void> {
+  await Promise.allSettled([...pendingVocabWrites.values()]);
+}
+
+/**
+ * LLM-fill the empty cells of a file's Enrichment columns: one chat call per
+ * row that still has an empty target cell (fully-filled rows are never sent;
+ * non-empty cells are never overwritten — enforced in Rust). `enrichKey`
+ * (sourceId + filename) keys the progress events and cancellation. Resolves
+ * with ALL rows in input order, filled where the model supplied a value.
+ */
+export async function enrichVocabFile(
+  enrichKey: string,
+  provider: Provider,
+  guidance: string,
+  termColumn: string,
+  targetColumns: string[],
+  headers: string[],
+  rows: string[][],
+  onProgress?: (ev: VocabEnrichEvent) => void
+): Promise<VocabEnrichResult> {
+  let unlisten: UnlistenFn | undefined;
+  try {
+    if (onProgress) {
+      unlisten = await listen<VocabEnrichEvent>("ac-vocab-enrich", (ev) => {
+        if (ev.payload.enrichKey === enrichKey) onProgress(ev.payload);
+      });
+    }
+    return await invoke<VocabEnrichResult>("enrich_vocab_file", {
+      enrichKey,
+      provider,
+      guidance,
+      termColumn,
+      targetColumns,
+      headers,
+      rows,
+    });
+  } finally {
+    if (unlisten) unlisten();
+  }
+}
+
+/** Cancel an in-flight enrich run by its enrich key. */
+export async function cancelVocabEnrich(enrichKey: string): Promise<void> {
+  await invoke("cancel_vocab_enrich", { enrichKey });
 }
 
 /**
@@ -105,7 +246,7 @@ export async function downloadVocabFile(sourceId: string, filename: string): Pro
 export async function syncVocabSource(
   sourceId: string,
   provider: EmbeddingProvider,
-  fields: VocabSourceField[],
+  fields: { name: string; includeForAI: boolean }[],
   termField: string | null,
   rebuild: boolean,
   expectedFiles: string[],
@@ -113,6 +254,10 @@ export async function syncVocabSource(
 ): Promise<VocabSyncResult> {
   let unlisten: UnlistenFn | undefined;
   try {
+    // A pending editor write replaces the staged bytes sync is about to
+    // read — land it first, or the diff (and its problem-row refusal)
+    // would judge pre-edit data.
+    await flushPendingVocabWrites();
     if (onProgress) {
       unlisten = await listen<VocabSyncEvent>("ac-vocab-sync", (ev) => {
         if (ev.payload.sourceId === sourceId) onProgress(ev.payload);
@@ -120,7 +265,7 @@ export async function syncVocabSource(
     }
     return await invoke<VocabSyncResult>("sync_vocab_source", {
       sourceId,
-      provider: toRustProvider(provider),
+      provider: toRustEmbeddingProvider(provider),
       fields,
       termField,
       expectedFiles,
@@ -157,8 +302,8 @@ export async function flushAllVocab(): Promise<void> {
 }
 
 /** One row of a source's synced table, for the manual vocab-picker dropdown:
- *  the term plus its other detected columns, so `vterms` (app/styles.ts) can
- *  resolve the source's configured label/badge columns. */
+ *  the term plus its other detected columns, so the picker can resolve the
+ *  source's configured label column per hit (see `termLabel`, app/styles.ts). */
 export interface VocabTermEntry {
   term: string;
   columns: Record<string, string>;
@@ -169,10 +314,18 @@ interface RustVocabTermRow {
   columnsJson: string;
 }
 
-/** Full listing of every term in one source's synced table, for the manual
- *  vocab-picker dropdown. Empty array when the source has never been synced. */
-export async function listVocabTerms(sourceId: string): Promise<VocabTermEntry[]> {
-  const rows = await invoke<RustVocabTermRow[]>("list_vocab_terms", { sourceId });
+/** How many terms one picker fetch may return — the window for the initial
+ *  view and the cap per search. Rust clamps harder; this is the renderer's
+ *  ask. */
+export const PICKER_WINDOW = 100;
+
+/** Bounded substring search over one source's synced table — a
+ *  case-insensitive `contains` on the term, capped so a whole vocabulary
+ *  never ships into the renderer; the empty query returns the earliest stored
+ *  rows (the picker's initial window). Empty array when the source has never
+ *  been synced. */
+export async function searchVocabTerms(sourceId: string, query: string, limit: number): Promise<VocabTermEntry[]> {
+  const rows = await invoke<RustVocabTermRow[]>("search_vocab_terms", { sourceId, query, limit });
   return rows.map((r) => {
     let columns: Record<string, string> = {};
     try {

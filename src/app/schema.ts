@@ -1,27 +1,29 @@
 // Runtime validation schemas for untrusted settings JSON.
 //
-// Two entry points are untrusted: a user-selected import file
-// (`importSettings`) and the persisted `settings.json` (`loadState`, which may
-// be hand-edited or come from an older schema). Both are validated here before
-// they are trusted as `Settings`, instead of being `JSON.parse`d and cast.
+// The one untrusted entry point is the persisted `settings.json` (`loadState`,
+// which may be hand-edited or come from an older schema). It is validated here
+// before it is trusted as `Settings`, instead of being `JSON.parse`d and cast.
 
 import { z } from "zod";
 
 const fieldType = z.enum(["open", "vocab"]);
 const apiFormat = z.enum(["openai", "anthropic", "gemini", "custom"]);
-const embeddingApiFormat = z.enum(["openai", "gemini"]);
+const embeddingApiFormat = z.enum(["openai", "gemini", "custom"]);
 const thinkingEffort = z.enum(["low", "medium", "high"]);
 
 const CatalogueFieldSchema = z.object({
   id: z.string(),
   name: z.string(),
   type: fieldType,
-  layout: z.string(),
   prompt: z.string(),
   vocabSources: z.array(z.string()),
   // `.default(1)` so settings written before this field existed load cleanly —
   // an absent key reads as 1 (single: the AI picks only the top match).
   maxComponents: z.number().int().min(0).default(1),
+  // `.default(null)` so settings written before per-field retrieval overrides
+  // existed load cleanly — an absent key reads as "use the global counts".
+  netCount: z.number().int().min(1).max(100).nullable().default(null),
+  shortlistCount: z.number().int().min(1).nullable().default(null),
 });
 
 const VocabSourceFileSchema = z.object({
@@ -30,12 +32,17 @@ const VocabSourceFileSchema = z.object({
   addedDate: z.string(),
   sizeBytes: z.number(),
   rowCountLast: z.number().optional(),
-  rowCountSyncedLast: z.number().optional(),
+  enrichmentGuidance: z.string().optional(),
 });
+
+const vocabColumnRole = z.enum(["term", "label", "enrich", "off"]);
 
 const VocabSourceFieldSchema = z.object({
   name: z.string(),
-  includeForAI: z.boolean(),
+  // `.default("off")` so settings written before roles existed load cleanly —
+  // the raw-JSON pre-pass in lib/store.ts derives real roles from the old
+  // shape before this schema sees them; the default covers anything else.
+  role: vocabColumnRole.default("off"),
 });
 
 const VocabEmbeddingStatusSchema = z.object({
@@ -52,13 +59,6 @@ const VocabSourceSchema = z.object({
   name: z.string(),
   files: z.array(VocabSourceFileSchema),
   fields: z.array(VocabSourceFieldSchema),
-  // Nullable + defaulted (rather than merely `.nullable()`) so settings
-  // persisted before these roles existed — which won't have the keys at all
-  // — load with the safe "use positional/no role" default instead of failing
-  // validation. See VocabSource's doc comment in app/types.ts.
-  ingestionField: z.string().nullable().default(null),
-  labelField: z.string().nullable().default(null),
-  badgeField: z.string().nullable().default(null),
   embedding: VocabEmbeddingStatusSchema,
 });
 
@@ -72,6 +72,7 @@ const ProviderSchema = z.object({
   apiFormat: apiFormat.optional(),
   thinking: thinkingEffort.optional(),
   connStatus: z.enum(["ok", "err", "untested"]).optional(),
+  requestsPerMinute: z.number().int().positive().optional(),
   // Custom-format-only fields; absent for every other format (and for custom
   // providers saved before they existed).
   authHeader: z.string().optional(),
@@ -101,11 +102,21 @@ const EmbeddingProviderSchema = z.object({
   imageInputModels: z.array(z.string()).nullable().optional(),
   apiFormat: embeddingApiFormat.optional(),
   connStatus: z.enum(["ok", "err", "untested"]).optional(),
+  requestsPerMinute: z.number().int().positive().optional(),
+  // Custom-format-only fields; absent for every other format (and for custom
+  // providers saved before they existed).
+  authHeader: z.string().optional(),
+  textTemplate: z.string().optional(),
+  imageTemplate: z.string().optional(),
 });
 
 const ArtefactFieldSchema = z.object({
   id: z.string(),
   name: z.string(),
+  // `.default("value")` so settings written before the role existed load with
+  // every column an ordinary record column — the one-time role migration in
+  // lib/store.ts then designates the image column before this schema parses.
+  role: z.enum(["value", "image"]).default("value"),
   description: z.string(),
   // `.default("")` so settings.json written before this field existed load
   // cleanly — an absent key reads as "no per-column analysis guidance".
@@ -125,14 +136,14 @@ const ArtefactFieldSchema = z.object({
 });
 
 /**
- * Full `Settings` shape. Used to validate a user-selected import file, where a
- * malformed payload should surface a precise error rather than a runtime crash.
+ * Full `Settings` shape — the base `PersistedSettingsSchema` relaxes for
+ * older settings files.
  */
-export const SettingsSchema = z.object({
+const SettingsSchema = z.object({
   artefactAnalysisSystemPromptInstruction: z.string(),
+  partitionSystemPromptInstruction: z.string(),
   vocabNetCount: z.number(),
   vocabShortlistCount: z.number(),
-  validationEnabled: z.boolean(),
   fields: z.array(CatalogueFieldSchema),
   vocabSources: z.array(VocabSourceSchema),
   providers: z.array(ProviderSchema),
@@ -140,6 +151,9 @@ export const SettingsSchema = z.object({
   embeddingProviders: z.array(EmbeddingProviderSchema),
   activeEmbeddingProvider: z.string().nullable(),
   artefactFields: z.array(ArtefactFieldSchema),
+  fieldPromptDefinitionsBackfilled: z.boolean(),
+  imageColumnPromptBackfilled: z.boolean(),
+  knownLatestVersion: z.string(),
 });
 
 /**
@@ -157,17 +171,26 @@ export const SettingsSchema = z.object({
  * custom prompt across the stage rename.
  *
  * The pre-XML-pipeline keys `systemPromptInstruction` and
- * `systemPromptContractOverride` (the old Call-2 prompt + JSON contract) are
+ * `systemPromptContractOverride` (the old prompt + JSON contract) are
  * accepted here for back-compat but dropped by `withDefaultSettings` — the JSON
  * contract is fundamentally replaced by the fixed XML contract in Rust.
  */
 export const PersistedSettingsSchema = SettingsSchema.partial({
   artefactAnalysisSystemPromptInstruction: true,
+  partitionSystemPromptInstruction: true,
   vocabNetCount: true,
   vocabShortlistCount: true,
-  validationEnabled: true,
   activeProvider: true,
   activeEmbeddingProvider: true,
+  // Optional so settings written before the flag existed load cleanly — an
+  // absent key reads as "the one-time prompt backfill has not run yet".
+  fieldPromptDefinitionsBackfilled: true,
+  // Same back-compat: an absent key reads as "the image prompt backfill has
+  // not run yet".
+  imageColumnPromptBackfilled: true,
+  // Optional so settings written before the update-check flag existed load
+  // cleanly — an absent key reads as "no release seen yet".
+  knownLatestVersion: true,
 })
   .extend({
     // Arrays are optional so an absent key produces `undefined` (not `[]`).

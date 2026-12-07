@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { isTabDirty } from "./drafts";
-import { initialState, embeddingProviderDraftFromSettings, providerDraftFromSettings } from "./state";
+import { blankEmbeddingProviderEntry, initialState, embeddingProviderDraftFromSettings, providerDraftFromSettings } from "./state";
 import type { AppState, EmbeddingProviderDraft, ProviderDraft } from "./state";
 import type { Settings } from "./types";
 
@@ -57,11 +57,42 @@ describe("isTabDirty modelProviders — machine-written test fields never flag t
     expect(isTabDirty(stateWith({ providerDraft: draft, settings }), "modelProviders")).toBe(true);
   });
 
+  it("a multipart body-mode edit flags the tab", () => {
+    const custom = { ...CHAT, apiFormat: "custom" as const, bodyTemplate: '{"input":"{{input}}"}' };
+    const settings = settingsWith({ providers: [custom] });
+    const fromSettings = providerDraftFromSettings(settings);
+    const draft: ProviderDraft = {
+      ...fromSettings,
+      providers: [{ ...fromSettings.providers[0], bodyKind: "multipart", formFields: [{ key: "input", type: "text", value: "{{input}}" }, { key: "image", type: "file", value: "" }] }],
+    };
+    expect(isTabDirty(stateWith({ providerDraft: draft, settings }), "modelProviders")).toBe(true);
+  });
+
+  it("a saved multipart provider's cloned draft is clean", () => {
+    // Save keeps the draft alive with its own clones of formFields, so the
+    // comparison must be structural, not by reference.
+    const settings = settingsWith({ providers: [{ ...CHAT, apiFormat: "custom", bodyKind: "multipart", formFields: [{ key: "input", type: "text", value: "{{input}}" }, { key: "image", type: "file", value: "" }] }] });
+    expect(isTabDirty(stateWith({ providerDraft: providerDraftFromSettings(settings), settings }), "modelProviders")).toBe(false);
+  });
+
   it("a draft provider missing from settings (new row) flags the tab", () => {
     const settings = settingsWith({ embeddingProviders: [] });
     const draft = embeddingProviderDraftFromSettings(settings);
-    draft.providers = [{ id: "new", name: "", baseUrl: "", apiKey: "", model: "", apiFormat: "openai", modelOptions: [], imageInputModels: null, connStatus: "untested" }];
+    draft.providers = [blankEmbeddingProviderEntry("new")];
     expect(isTabDirty(stateWith({ embProviderDraft: draft, settings }), "modelProviders")).toBe(true);
+  });
+
+  it("a custom request template edit flags the tab", () => {
+    const custom = { ...EMB, apiFormat: "custom" as const, authHeader: "x-api-key", textTemplate: '{"model":"{{model}}","input":"{{input}}"}', imageTemplate: '{"image":"{{image}}"}' };
+    const settings = settingsWith({ embeddingProviders: [custom] });
+    const fromSettings = embeddingProviderDraftFromSettings(settings);
+    const draft: EmbeddingProviderDraft = {
+      ...fromSettings,
+      providers: [{ ...fromSettings.providers[0], authHeader: "", textTemplate: '{"texts":"{{input}}"}' }],
+    };
+    expect(isTabDirty(stateWith({ embProviderDraft: draft, settings }), "modelProviders")).toBe(true);
+    // The round trip through the draft row is clean on its own.
+    expect(isTabDirty(stateWith({ embProviderDraft: fromSettings, settings }), "modelProviders")).toBe(false);
   });
 
   it("an active-selection flip flags the tab", () => {

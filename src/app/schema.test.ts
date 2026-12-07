@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { PersistedSettingsSchema } from "./schema";
 
-const legacyField = { id: "f1", name: "Material", type: "vocab", layout: "row", prompt: "", vocabSources: [] };
+const legacyField = { id: "f1", name: "Material", type: "vocab", prompt: "", vocabSources: [] };
 
 describe("CatalogueFieldSchema back-compat (via PersistedSettingsSchema)", () => {
   it("loads fields written before maxComponents as single (1)", () => {

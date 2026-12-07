@@ -1,15 +1,26 @@
-// App state shape + reducer, mirroring the reference DCLogic component.
+// App state shape + reducer — the single-authority state module.
 // Persistence (load/save beside the binary) is handled in store.ts and wired
 // by an effect in App.tsx.
 
 import { _DEF, _DEF_AF, IMAGE_PANE_W, SOURCE_LABEL_W } from "./defaults";
 import type { SaveState } from "../components/settings/SaveActions.types";
-import type { VocabTermEntry } from "../lib/vocab";
-import type { AiResults, AiSuggestion, ApiFormat, ArtefactField, ArtefactRow, CatalogueField, CustomBodyKind, EmbeddingApiFormat, FieldSelection, ProviderFormField, Screen, Settings, SettingsTab, ThinkingEffort, VocabSource } from "./types";
+import type { AiResults, AiSuggestion, ApiFormat, ArtefactField, ArtefactRow, CatalogueField, CustomBodyKind, EmbeddingApiFormat, EmbeddingProvider, FieldSelection, Provider, ProviderFormField, Screen, Settings, SettingsTab, ThinkingEffort, VocabSource } from "./types";
 
 /** One editable provider row in the unified providers draft. Mirrors a
  *  persisted Provider, plus the model list discovered by a successful Test
  *  Connection (kept here so the Model dropdown stays populated across edits). */
+/** Everything one deferred-save card row shows: its id, the domain item it
+ *  edits, whether it has unsaved edits, and its own Save-button status. The
+ *  shape every settings card-list tab maps its domain list into. */
+export interface CardRow<T> {
+  id: string;
+  field: T;
+  /** Whether this row has unsaved content edits. */
+  dirty: boolean;
+  /** Persist status of this row's own Save button. */
+  cardStatus: SaveState;
+}
+
 export type ProviderDraftEntry = {
   id: string;
   name: string;
@@ -31,6 +42,8 @@ export type ProviderDraftEntry = {
   thinking: ThinkingEffort | null;
   /** Custom format only: header name carrying the API key; "" = Bearer. */
   authHeader: string;
+  /** Requests-per-minute cap as typed; "" = unpaced. See `parseRequestsPerMinute`. */
+  requestsPerMinute: string;
   /** Custom format only: the JSON request body with the {{input}} token. */
   bodyTemplate: string;
   /** Custom format only: what the request body is; "json" (the template) or
@@ -44,10 +57,11 @@ export type ProviderDraftEntry = {
  *  `PATCH_SETTINGS` (which persists on every keystroke), edits accumulate here
  *  and are only written to disk when the user clicks Save — mirroring the
  *  providers draft layer. `null` means "no pending edits; render settings".
- *  The unified System Prompt moved to the Artefact File tab (Override-gated),
- *  so this draft now carries only the per-field list. */
+ *  Carries the per-field list plus the tab's Override-gated partition
+ *  preamble. */
 export type FieldDraft = {
   fields: CatalogueField[];
+  partitionSystemPromptInstruction: string;
 };
 
 /** In-memory draft of the whole Model Providers tab — a snapshot of providers +
@@ -75,6 +89,12 @@ export type EmbeddingProviderDraftEntry = {
   apiKey: string;
   model: string;
   apiFormat: EmbeddingApiFormat;
+  /** Custom format only; empty when the format isn't custom or nothing was typed. */
+  authHeader: string;
+  /** Requests-per-minute cap as typed; "" = unpaced. */
+  requestsPerMinute: string;
+  textTemplate: string;
+  imageTemplate: string;
   modelOptions: string[];
   /** Advertised image-input ids from the last Test Connection; `null` when
    *  unknown (no metadata or never tested). */
@@ -98,8 +118,9 @@ export type ArtefactDraft = {
 };
 
 /** Editable keys of an existing catalogue-field row (vocabSources is handled by
- *  add/remove-vocab-source actions, not the generic setter). */
-export type EditableCatalogueFieldKey = "name" | "type" | "prompt" | "maxComponents";
+ *  add/remove-vocab-source actions, not the generic setter). The retrieval
+ *  overrides accept null (= use the global count). */
+export type EditableCatalogueFieldKey = "name" | "type" | "prompt" | "maxComponents" | "netCount" | "shortlistCount";
 
 /** Editable keys of an existing artefact-column row. */
 export type EditableArtefactFieldKey = "name" | "description" | "prompt" | "includeForAI" | "includeInExport" | "useColumnLetter" | "column";
@@ -120,8 +141,6 @@ export interface AppState {
   results: ArtefactRow[];
   expandedRows: Record<string, boolean>;
   fieldSelections: Record<string, FieldSelection>;
-  fieldDropdownOpen: Record<string, boolean>;
-  fieldDropdownSearch: Record<string, string>;
   resultsFilter: string;
   resultsSearch: string;
   /** Which artefact-file column ids the results search matches against. New
@@ -149,9 +168,11 @@ export interface AppState {
   nextQueueTicket: number;
   /** Live pipeline position for an in-flight `catalogue_artefact` run, keyed
    *  by row uid — transient (not persisted), mirroring `vocabSyncProgress`.
-   *  `step`/`total` count the row's pipeline stages (ai.rs `stage_plan`).
+   *  `step`/`total` are 1-based positions in the run's node plan (ai.rs
+   *  `node_plan` — the Pipeline tab's node walk); `stage` names the node that
+   *  just started and `stages` the run's full `stage_plan` sequence (ai.rs).
    *  Absent = not processing or the first event hasn't arrived. */
-  catalogueProgress: Record<string, { step: number; total: number }>;
+  catalogueProgress: Record<string, { step: number; total: number; stage: string; stages: string[] }>;
 
   // Settings
   settings: Settings;
@@ -180,15 +201,7 @@ export interface AppState {
    *  settings is what survives a restart. Absent = no sync in flight.
    *  `fileProgress` carries the per-file breakdown of the source totals
    *  (keyed by filename) when the source has more than one file. */
-  vocabSyncProgress: Record<string, { rowsDone: number; rowsTotal: number; fileProgress?: Record<string, { rowsDone: number; rowsTotal: number }> }>;
-  /** Full term list fetched from a synced source's LanceDB table, keyed by
-   *  source id — transient (not persisted), populated on demand by
-   *  `ensureVocabTermsLoaded` and consumed by `vterms` (app/styles.ts) to
-   *  drive the manual vocab-picker dropdown. Absent = not yet fetched. */
-  vocabTermCache: Record<string, VocabTermEntry[]>;
-  /** Source ids with a `listVocabTerms` fetch currently in flight, so
-   *  `ensureVocabTermsLoaded` doesn't fire a duplicate concurrent request. */
-  vocabTermCacheLoading: Record<string, boolean>;
+  vocabSyncProgress: Record<string, { rowsDone: number; rowsTotal: number; retryInSecs?: number; fileProgress?: Record<string, { rowsDone: number; rowsTotal: number }> }>;
 
   // Providers form — a single unified draft (mirrors fieldDraft): per-card
   // content edits accumulate here and persist on the card's own Save, while
@@ -227,10 +240,11 @@ export interface AppState {
   /** Pending catalogue-field edits (system prompt + fields list). Persisted only
    *  on explicit Save; `null` while there are no unsaved edits. */
   fieldDraft: FieldDraft | null;
-  /** Transient gate: when true the locked output-contract (Part 2) box is
-   *  editable. Always reset to false on Save or Discard, so overriding it
-   *  always requires pressing Override first. */
-  contractEditing: boolean;
+  /** Transient gate: when true the Override-gated prompt editors (the
+   *  Artefact File and Cataloguing Fields tab preamble boxes) are editable.
+   *  Always reset to false on Save or Discard, so overriding always requires
+   *  pressing Override first. */
+  promptEditing: boolean;
 
   // Artefact field editing — deferred draft (mirrors fieldDraft). Column
   // edits/adds/deletes buffer here until the tab-level Save; rows expand on
@@ -274,8 +288,6 @@ export const initialState: AppState = {
   results: [],
   expandedRows: {},
   fieldSelections: {},
-  fieldDropdownOpen: {},
-  fieldDropdownSearch: {},
   resultsFilter: "all",
   resultsSearch: "",
   // Empty at init; the INIT reducer seeds it from the loaded settings' column
@@ -297,8 +309,6 @@ export const initialState: AppState = {
   vocabCardSaveStatus: {},
   vocabCardError: {},
   vocabSyncProgress: {},
-  vocabTermCache: {},
-  vocabTermCacheLoading: {},
 
   providerDraft: null,
   provStatus: {},
@@ -315,7 +325,7 @@ export const initialState: AppState = {
 
   fieldCardSaveStatus: {},
   fieldDraft: null,
-  contractEditing: false,
+  promptEditing: false,
 
   artefactDraft: null,
   artefactCardSaveStatus: {},
@@ -350,7 +360,7 @@ export type Action =
   | { type: "QUEUE_ROWS"; uids: string[] }
   | { type: "UNQUEUE_ROWS"; uids: string[] }
   | { type: "SET_QUEUE_RUNNING"; running: boolean }
-  | { type: "SET_CATALOGUE_PROGRESS"; uid: string; step: number; total: number }
+  | { type: "SET_CATALOGUE_PROGRESS"; uid: string; step: number; total: number; stage: string; stages: string[] }
   | { type: "CLEAR_CATALOGUE_PROGRESS"; uid: string }
   | { type: "SET_ROW_IMAGE"; uid: string; imagePath: string }
   | { type: "SET_PARSE_ERROR"; error: string | null }
@@ -362,9 +372,6 @@ export type Action =
   | { type: "SET_SEARCH_COLS_AF"; ids: string[] }
   | { type: "SET_SEARCH_COLS_CAT"; ids: string[] }
   | { type: "SET_EXPORT_WARNING"; message: string | null }
-  | { type: "SET_FIELD_SEARCH"; key: string; value: string }
-  | { type: "OPEN_DD"; key: string }
-  | { type: "CLOSE_ALL_DD" }
   | {
       type: "TOGGLE_FIELD_VALUE";
       key: string;
@@ -388,11 +395,8 @@ export type Action =
   | { type: "SET_VOCAB_CARD_STATUS"; id: string; status: SaveState }
   | { type: "SET_VOCAB_CARD_ERROR"; id: string; error: string | null }
   | { type: "SET_VOCAB_SYNC_PROGRESS"; id: string; rowsDone: number; rowsTotal: number; fileProgress?: Record<string, { rowsDone: number; rowsTotal: number }> }
+  | { type: "SET_VOCAB_SYNC_WAIT"; id: string; retryInSecs: number }
   | { type: "CLEAR_VOCAB_SYNC_PROGRESS"; id: string }
-  | { type: "SET_VOCAB_TERMS_LOADING"; id: string }
-  | { type: "SET_VOCAB_TERMS"; id: string; terms: VocabTermEntry[] }
-  | { type: "CLEAR_VOCAB_TERMS"; id: string }
-  | { type: "CLEAR_ALL_VOCAB_TERMS" }
   | { type: "PATCH_PROVIDER_DRAFT"; patch: (d: ProviderDraft) => ProviderDraft }
   | { type: "CLEAR_PROVIDER_DRAFT" }
   | { type: "SET_PROV_STATUS"; id: string; test: "testing" | "ok" | "err" | null; error?: string }
@@ -411,12 +415,12 @@ export type Action =
   | { type: "SET_FIELD_CARD_STATUS"; id: string; status: SaveState }
   | { type: "PATCH_FIELD_DRAFT"; patch: (d: FieldDraft) => FieldDraft }
   | { type: "CLEAR_FIELD_DRAFT" }
-  | { type: "SET_CONTRACT_EDITING"; editing: boolean }
+  | { type: "SET_PROMPT_EDITING"; editing: boolean }
   | { type: "TOGGLE_AF"; id: string }
   | { type: "PATCH_ARTEFACT_DRAFT"; patch: (d: ArtefactDraft) => ArtefactDraft }
   | { type: "CLEAR_ARTEFACT_DRAFT" }
   | { type: "SET_ARTEFACT_CARD_STATUS"; id: string; status: SaveState }
-  | { type: "SET_ALL_EXPANDED"; scope: "settingsFieldExpanded" | "settingsVocabExpanded" | "embProviderExpanded" | "artefactFieldExpanded" | "expandedRows"; ids: string[]; expanded: boolean };
+  | { type: "SET_ALL_EXPANDED"; scope: "settingsFieldExpanded" | "settingsVocabExpanded" | "artefactFieldExpanded" | "expandedRows"; ids: string[]; expanded: boolean };
 
 /** Keep the search-column scope in step with the settings' column ids: keep
  *  selection for columns that still exist, and add any new columns
@@ -439,7 +443,7 @@ function reconcileSearchCols(state: AppState): AppState {
 
 /** Drop every entry belonging to the given rows from a per-row map. Keys are
  *  either the bare uid (expandedRows, aiResults) or `${uid}_<fieldId>`
- *  (fieldSelections, fieldDropdownOpen/Search). */
+ *  (fieldSelections). */
 function pruneRowEntries<T>(rec: Record<string, T>, uids: Set<string>): Record<string, T> {
   const owned = (k: string) => {
     if (uids.has(k)) return true;
@@ -464,9 +468,7 @@ function multiSelection(values: string[]): FieldSelection {
 export function reducer(state: AppState, action: Action): AppState {
   switch (action.type) {
     case "INIT":
-      // Reconcile so the loaded settings' columns are searchable by default —
-      // without this the scope stayed empty after a load and non-empty queries
-      // matched nothing until some later settings write happened to reconcile.
+      // Reconcile so the loaded settings' columns are searchable by default.
       return reconcileSearchCols({ ...state, settings: action.settings, darkMode: action.darkMode, zoom: action.zoom, sourceLabelW: action.sourceLabelW, imagePaneW: action.imagePaneW, loaded: true, fieldDraft: null, providerDraft: null, embProviderDraft: null, vocabDraft: null, artefactDraft: null });
     case "SET_DARK":
       return { ...state, darkMode: action.darkMode };
@@ -550,8 +552,8 @@ export function reducer(state: AppState, action: Action): AppState {
       return { ...state, results, aiResults, fieldSelections };
     }
     // Per-row delete / delete-all-of-file: drop the rows and every per-row map
-    // entry (expandedRows/aiResults keyed by uid; fieldSelections/fieldDropdown*
-    // keyed `${uid}_<fieldId>`).
+    // entry (expandedRows/aiResults keyed by uid; fieldSelections keyed
+    // `${uid}_<fieldId>`).
     case "REMOVE_ROWS": {
       const uids = new Set(action.uids);
       const results = state.results.filter((r) => !uids.has(r.uid));
@@ -563,8 +565,6 @@ export function reducer(state: AppState, action: Action): AppState {
         expandedRows: pruneRowEntries(state.expandedRows, uids),
         catalogueProgress: pruneRowEntries(state.catalogueProgress, uids),
         fieldSelections: pruneRowEntries(state.fieldSelections, uids),
-        fieldDropdownOpen: pruneRowEntries(state.fieldDropdownOpen, uids),
-        fieldDropdownSearch: pruneRowEntries(state.fieldDropdownSearch, uids),
       };
     }
     // Queueing: flip the listed rows to `queued` in one dispatch so a Start/
@@ -644,16 +644,11 @@ export function reducer(state: AppState, action: Action): AppState {
       return { ...state, searchColsCat: action.ids };
     case "SET_EXPORT_WARNING":
       return { ...state, exportWarning: action.message };
-    case "SET_FIELD_SEARCH":
-      return { ...state, fieldDropdownSearch: { ...state.fieldDropdownSearch, [action.key]: action.value } };
-    case "OPEN_DD":
-      return { ...state, fieldDropdownOpen: { [action.key]: true } };
-    case "CLOSE_ALL_DD":
-      return { ...state, fieldDropdownOpen: {} };
     case "TOGGLE_FIELD_VALUE": {
       // Single-pick vocab fields (maxComponents 1): the pick replaces the
-      // selection and the dropdown closes — there is nothing else to pick.
-      // Re-picking the selected term is an idempotent replace, not a deselect.
+      // selection — there is nothing else to pick (the picker's popover
+      // closes itself). Re-picking the selected term is an idempotent
+      // replace, not a deselect.
       if (!action.multi) {
         const selection: FieldSelection = {
           source: action.source,
@@ -665,12 +660,11 @@ export function reducer(state: AppState, action: Action): AppState {
         return {
           ...state,
           fieldSelections: { ...state.fieldSelections, [action.key]: selection },
-          fieldDropdownOpen: {},
         };
       }
       // Multi-component fields toggle: picking an already-selected term
-      // removes it, anything else is appended. The dropdown stays open (no
-      // fieldDropdownOpen reset) so several terms can be picked in one go.
+      // removes it, anything else is appended. The picker's popover stays
+      // open so several terms can be picked in one go.
       const existing = state.fieldSelections[action.key];
       const values = existing ? existing.values.slice() : [];
       const idx = values.findIndex((v) => v.toLowerCase() === action.value.toLowerCase());
@@ -693,7 +687,7 @@ export function reducer(state: AppState, action: Action): AppState {
     case "CLEAR_FIELD": {
       const fs = { ...state.fieldSelections };
       delete fs[action.key];
-      return { ...state, fieldSelections: fs, fieldDropdownOpen: {} };
+      return { ...state, fieldSelections: fs };
     }
     case "SET_OPEN_VALUE":
       return {
@@ -745,6 +739,12 @@ export function reducer(state: AppState, action: Action): AppState {
     }
     case "SET_VOCAB_SYNC_PROGRESS":
       return { ...state, vocabSyncProgress: { ...state.vocabSyncProgress, [action.id]: { rowsDone: action.rowsDone, rowsTotal: action.rowsTotal, fileProgress: action.fileProgress } } };
+    case "SET_VOCAB_SYNC_WAIT": {
+      // A rate-limit pause annotates the last progress; the next progress event replaces it.
+      const current = state.vocabSyncProgress[action.id];
+      if (!current) return state;
+      return { ...state, vocabSyncProgress: { ...state.vocabSyncProgress, [action.id]: { ...current, retryInSecs: action.retryInSecs } } };
+    }
     case "CLEAR_VOCAB_SYNC_PROGRESS": {
       if (!state.vocabSyncProgress[action.id]) return state;
       const vocabSyncProgress = { ...state.vocabSyncProgress };
@@ -752,30 +752,13 @@ export function reducer(state: AppState, action: Action): AppState {
       return { ...state, vocabSyncProgress };
     }
     case "SET_CATALOGUE_PROGRESS":
-      return { ...state, catalogueProgress: { ...state.catalogueProgress, [action.uid]: { step: action.step, total: action.total } } };
+      return { ...state, catalogueProgress: { ...state.catalogueProgress, [action.uid]: { step: action.step, total: action.total, stage: action.stage, stages: action.stages } } };
     case "CLEAR_CATALOGUE_PROGRESS": {
       if (!state.catalogueProgress[action.uid]) return state;
       const catalogueProgress = { ...state.catalogueProgress };
       delete catalogueProgress[action.uid];
       return { ...state, catalogueProgress };
     }
-    case "SET_VOCAB_TERMS_LOADING":
-      return { ...state, vocabTermCacheLoading: { ...state.vocabTermCacheLoading, [action.id]: true } };
-    case "SET_VOCAB_TERMS": {
-      const vocabTermCacheLoading = { ...state.vocabTermCacheLoading };
-      delete vocabTermCacheLoading[action.id];
-      return { ...state, vocabTermCache: { ...state.vocabTermCache, [action.id]: action.terms }, vocabTermCacheLoading };
-    }
-    case "CLEAR_VOCAB_TERMS": {
-      if (!(action.id in state.vocabTermCache) && !state.vocabTermCacheLoading[action.id]) return state;
-      const vocabTermCache = { ...state.vocabTermCache };
-      const vocabTermCacheLoading = { ...state.vocabTermCacheLoading };
-      delete vocabTermCache[action.id];
-      delete vocabTermCacheLoading[action.id];
-      return { ...state, vocabTermCache, vocabTermCacheLoading };
-    }
-    case "CLEAR_ALL_VOCAB_TERMS":
-      return { ...state, vocabTermCache: {}, vocabTermCacheLoading: {} };
 
     case "PATCH_PROVIDER_DRAFT": {
       // Self-heal: seed from persisted settings when no draft exists yet. Edits
@@ -861,9 +844,9 @@ export function reducer(state: AppState, action: Action): AppState {
     case "CLEAR_FIELD_DRAFT":
       // Discard: drop the draft so the UI renders the persisted settings again,
       // and re-lock the output-contract box so a later edit needs Override again.
-      return { ...state, fieldDraft: null, contractEditing: false };
-    case "SET_CONTRACT_EDITING":
-      return { ...state, contractEditing: action.editing };
+      return { ...state, fieldDraft: null, promptEditing: false };
+    case "SET_PROMPT_EDITING":
+      return { ...state, promptEditing: action.editing };
 
     case "TOGGLE_AF": {
       const e = { ...state.artefactFieldExpanded };
@@ -897,6 +880,7 @@ function fieldDraftFromSettings(s: Settings): FieldDraft {
     // Shallow-clone each field and its vocabSources array so patch fns can
     // mutate copies without touching persisted state.
     fields: s.fields.map((f) => ({ ...f, vocabSources: [...f.vocabSources] })),
+    partitionSystemPromptInstruction: s.partitionSystemPromptInstruction ?? "",
   };
 }
 
@@ -906,23 +890,71 @@ function fieldDraftFromSettings(s: Settings): FieldDraft {
 export function providerDraftFromSettings(s: Settings): ProviderDraft {
   return {
     activeProvider: s.activeProvider,
-    // Clone each entry (and its modelOptions array) so patch fns can mutate
-    // copies without touching persisted state.
-    providers: s.providers.map((p) => ({
-      id: p.id,
-      name: p.name,
-      baseUrl: p.baseUrl,
-      apiKey: p.apiKey,
-      model: p.model,
-      apiFormat: p.apiFormat ?? "openai",
-      modelOptions: [...(p.modelOptions ?? [])],
-      connStatus: p.connStatus ?? "untested",
-      thinking: p.thinking ?? null,
-      authHeader: p.authHeader ?? "",
-      bodyTemplate: p.bodyTemplate ?? "",
-      bodyKind: p.bodyKind ?? "json",
-      formFields: (p.formFields ?? []).map((f) => ({ ...f })),
-    })),
+    providers: s.providers.map(providerDraftEntry),
+  };
+}
+
+/** The typed requests-per-minute cap as a persisted value: a positive whole
+ *  number, else `undefined` (unpaced). */
+export function parseRequestsPerMinute(text: string): number | undefined {
+  const n = Number(text.trim());
+  return Number.isInteger(n) && n > 0 ? n : undefined;
+}
+
+/** A persisted cap as the editable text ("" = unpaced). */
+export function requestsPerMinuteText(value: number | undefined): string {
+  return value ? String(value) : "";
+}
+
+/** The vision-provider fields a user authors — the ones dirty checks compare.
+ *  `modelOptions`/`connStatus` are machine-written by Test Connection and must
+ *  never flag a row. */
+export const PROVIDER_AUTHORED_KEYS = [
+  "name", "baseUrl", "apiKey", "model", "apiFormat", "thinking", "authHeader", "requestsPerMinute", "bodyTemplate", "bodyKind", "formFields",
+] as const satisfies readonly (keyof ProviderDraftEntry)[];
+
+/** A new, unsaved vision-provider row. */
+export function blankProviderEntry(id: string): ProviderDraftEntry {
+  return {
+    id, name: "", baseUrl: "", apiKey: "", model: "",
+    apiFormat: "openai", modelOptions: [], connStatus: "untested",
+    thinking: null, authHeader: "", requestsPerMinute: "", bodyTemplate: "", bodyKind: "json", formFields: [],
+  };
+}
+
+/** One persisted vision provider as an editable draft row — the baseline dirty
+ *  checks compare against. */
+export function providerDraftEntry(p: Provider): ProviderDraftEntry {
+  return {
+    id: p.id,
+    name: p.name,
+    baseUrl: p.baseUrl,
+    apiKey: p.apiKey,
+    model: p.model,
+    apiFormat: p.apiFormat ?? "openai",
+    modelOptions: [...(p.modelOptions ?? [])],
+    connStatus: p.connStatus ?? "untested",
+    thinking: p.thinking ?? null,
+    authHeader: p.authHeader ?? "",
+    requestsPerMinute: requestsPerMinuteText(p.requestsPerMinute),
+    bodyTemplate: p.bodyTemplate ?? "",
+    bodyKind: p.bodyKind ?? "json",
+    formFields: (p.formFields ?? []).map((f) => ({ ...f })),
+  };
+}
+
+/** One draft row as it persists: the card's own status rides along; blank
+ *  custom strings drop, and multipart-only keys persist only in multipart mode
+ *  so a switch back to JSON leaves no stale form behind. */
+export function providerFromDraft(entry: ProviderDraftEntry): Provider {
+  return {
+    id: entry.id, name: entry.name, baseUrl: entry.baseUrl, apiKey: entry.apiKey,
+    model: entry.model, apiFormat: entry.apiFormat, modelOptions: entry.modelOptions,
+    connStatus: entry.connStatus, thinking: entry.thinking ?? undefined,
+    authHeader: entry.authHeader || undefined, requestsPerMinute: parseRequestsPerMinute(entry.requestsPerMinute),
+    bodyTemplate: entry.bodyTemplate || undefined,
+    bodyKind: entry.bodyKind === "multipart" ? "multipart" : undefined,
+    formFields: entry.bodyKind === "multipart" && entry.formFields.length ? entry.formFields.map((f) => ({ ...f })) : undefined,
   };
 }
 
@@ -942,23 +974,57 @@ export function vocabDraftFromSettings(s: Settings): VocabDraft {
   };
 }
 
+/** The embedding-provider fields a user authors — the ones dirty checks
+ *  compare. The model list and test status are machine-written by Test
+ *  Connection and must never flag a row. */
+export const EMBEDDING_PROVIDER_AUTHORED_KEYS = [
+  "name", "baseUrl", "apiKey", "model", "apiFormat", "authHeader", "requestsPerMinute", "textTemplate", "imageTemplate",
+] as const satisfies readonly (keyof EmbeddingProviderDraftEntry)[];
+
+/** A new, unsaved embedding-provider row. */
+export function blankEmbeddingProviderEntry(id: string): EmbeddingProviderDraftEntry {
+  return {
+    id, name: "", baseUrl: "", apiKey: "", model: "",
+    apiFormat: "openai", authHeader: "", requestsPerMinute: "", textTemplate: "", imageTemplate: "",
+    modelOptions: [], imageInputModels: null, connStatus: "untested",
+  };
+}
+
+/** One persisted embedding provider as an editable draft row — the baseline
+ *  dirty checks compare against. */
+export function embeddingProviderDraftEntry(p: EmbeddingProvider): EmbeddingProviderDraftEntry {
+  return {
+    id: p.id, name: p.name, baseUrl: p.baseUrl, apiKey: p.apiKey, model: p.model,
+    apiFormat: p.apiFormat ?? "openai",
+    authHeader: p.authHeader ?? "", requestsPerMinute: requestsPerMinuteText(p.requestsPerMinute),
+    textTemplate: p.textTemplate ?? "", imageTemplate: p.imageTemplate ?? "",
+    modelOptions: [...(p.modelOptions ?? [])],
+    imageInputModels: p.imageInputModels ? [...p.imageInputModels] : null,
+    connStatus: p.connStatus ?? "untested",
+  };
+}
+
+/** One draft row as it persists: the card's own status rides along; the
+ *  custom fields drop when blank. */
+export function embeddingProviderFromDraft(entry: EmbeddingProviderDraftEntry): EmbeddingProvider {
+  return {
+    id: entry.id, name: entry.name, baseUrl: entry.baseUrl, apiKey: entry.apiKey, model: entry.model,
+    apiFormat: entry.apiFormat,
+    authHeader: entry.authHeader || undefined, requestsPerMinute: parseRequestsPerMinute(entry.requestsPerMinute),
+    textTemplate: entry.textTemplate || undefined,
+    imageTemplate: entry.imageTemplate || undefined,
+    modelOptions: entry.modelOptions, imageInputModels: entry.imageInputModels ?? undefined,
+    connStatus: entry.connStatus,
+  };
+}
+
 /** Snapshot of the Embedding Providers section from persisted settings — the
  *  baseline an embedding-providers draft is seeded from and compared against
  *  for dirty checks. Mirrors providerDraftFromSettings. */
 export function embeddingProviderDraftFromSettings(s: Settings): EmbeddingProviderDraft {
   return {
     activeProvider: s.activeEmbeddingProvider,
-    providers: s.embeddingProviders.map((p) => ({
-      id: p.id,
-      name: p.name,
-      baseUrl: p.baseUrl,
-      apiKey: p.apiKey,
-      model: p.model,
-      apiFormat: p.apiFormat ?? "openai",
-      modelOptions: [...(p.modelOptions ?? [])],
-      imageInputModels: p.imageInputModels ? [...p.imageInputModels] : null,
-      connStatus: p.connStatus ?? "untested",
-    })),
+    providers: s.embeddingProviders.map(embeddingProviderDraftEntry),
   };
 }
 
