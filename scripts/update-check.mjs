@@ -20,6 +20,7 @@
 // Dependency-free: uses only Node built-ins (child_process).
 
 import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
@@ -29,6 +30,10 @@ const TIMEOUT_MS = 5000;
 // Generous timeout for `npm update`, which hits the network and may fetch
 // multiple tarballs. Independent of TIMEOUT_MS above.
 const APPLY_TIMEOUT_MS = 180_000;
+// The Rust workspace lives beside the npm one; its held-back crates are
+// probed through cargo's own dry run (no extra tooling needed).
+const RUST_DIR = join(ROOT, "src-tauri");
+const RUST_TIMEOUT_MS = 30_000;
 
 // --- argv -----------------------------------------------------------------
 const ARGS = new Set(process.argv.slice(2));
@@ -98,6 +103,43 @@ function planNpmUpdates(outdated) {
   return { apply, review };
 }
 
+// --- Rust-managed deps via `cargo update --dry-run --verbose` -------------
+// Held-back crates are the lockfile entries older than the newest compatible
+// release ("Unchanged crate vA (available: vB)"). In-range drift is fixed by
+// `cargo update` (which never jumps a major); majors are listed for manual
+// review. Fail-open: missing cargo or a failed probe reports nothing.
+
+function cargoAvailable() {
+  const res = spawnSync("cargo", ["--version"], { timeout: 10_000 });
+  return !res.error;
+}
+
+function probeRustDeps() {
+  if (!existsSync(join(RUST_DIR, "Cargo.toml"))) return [];
+  const res = spawnSync("cargo", ["update", "--dry-run", "--verbose"], {
+    cwd: RUST_DIR,
+    encoding: "utf8",
+    timeout: RUST_TIMEOUT_MS,
+  });
+  if (res.error || res.status !== 0) return null;
+  const out = `${res.stdout ?? ""}${res.stderr ?? ""}`;
+  const held = [];
+  for (const m of out.matchAll(/^\s*Unchanged (\S+) v(\S+) \(available: v(\S+)\)/gm)) {
+    held.push({ name: m[1], current: m[2], latest: m[3] });
+  }
+  return held;
+}
+
+// In-range lockfile refresh. Returns true on success.
+function applyRustUpdates() {
+  const res = spawnSync("cargo", ["update"], {
+    cwd: RUST_DIR,
+    encoding: "utf8",
+    timeout: APPLY_TIMEOUT_MS,
+  });
+  return !res.error && res.status === 0;
+}
+
 // Run `npm update <pkgs...>`: bumps resolved versions within their ranges and
 // refreshes package-lock.json. Caret ranges in package.json are untouched.
 function applyNpmUpdates(pkgs) {
@@ -129,18 +171,18 @@ function stripAnsi(s) {
 
 // --- Main -----------------------------------------------------------------
 function probe() {
+  const rust = probeRustDeps();
   try {
-    return { npmOutdated: checkNpmDeps(), npmErr: null };
+    return { npmOutdated: checkNpmDeps(), npmErr: null, rust };
   } catch (e) {
-    return { npmOutdated: null, npmErr: e };
+    return { npmOutdated: null, npmErr: e, rust };
   }
 }
 
 // Default (no-flag) mode: non-mutating warning, printed in a box when anything
 // is outdated or a single quiet line when everything is current.
-function runReport({ npmOutdated, npmErr }) {
+function runReport({ npmOutdated, npmErr, rust }) {
   if (npmErr) {
-    // Network/registry down: fail open but loud.
     console.log(
       color.red(
         `[update-check] WARNING: could not reach registry — update check skipped. (${shortErr(npmErr)})`
@@ -149,24 +191,48 @@ function runReport({ npmOutdated, npmErr }) {
     return;
   }
 
-  if (npmOutdated.length === 0) {
-    // Quiet single line when fully current.
+  const rustQuiet = rust !== null && rust.length === 0;
+
+  // Both ecosystems quiet: one dim line, nothing else to say.
+  if (npmOutdated.length === 0 && rustQuiet) {
     console.log(`${color.dim("[update-check] all dependencies up to date")}`);
+    if (rust === null) {
+      console.log(
+        color.dim("[update-check] rust: cargo unavailable — held-back crates not checked")
+      );
+    }
     return;
   }
 
-  const lines = [
-    color.yellow(`npm deps: ${npmOutdated.length} outdated`),
-    ...npmOutdated.map(
-      (d) => `   ${color.dim("•")} ${pad(d.name, 22)} ${d.current} ${color.dim("→")} ${color.yellow(d.latest)}`
-    ),
-    color.dim("  Apply safe updates with `npm run update:deps`, or run `npm outdated` and bump manually."),
-  ];
+  const lines = [];
+  if (npmOutdated.length > 0) {
+    lines.push(color.yellow(`npm deps: ${npmOutdated.length} outdated`));
+    for (const d of npmOutdated) {
+      lines.push(
+        `   ${color.dim("•")} ${pad(d.name, 22)} ${d.current} ${color.dim("→")} ${color.yellow(d.latest)}`
+      );
+    }
+  }
+  if (rust === null) {
+    lines.push(color.dim("rust: cargo unavailable — held-back crates not checked"));
+  } else if (rust.length > 0) {
+    lines.push(color.yellow(`rust deps: ${rust.length} behind latest`));
+    for (const r of rust) {
+      lines.push(
+        `   ${color.dim("•")} ${pad(r.name, 22)} ${r.current} ${color.dim("→")} ${color.yellow(r.latest)}`
+      );
+    }
+  }
+  lines.push(
+    color.dim(
+      "  Apply safe updates with `npm run update:deps`, or run `npm outdated` / `cargo update` and bump manually."
+    )
+  );
   printBox(lines);
 }
 
 // `--update` mode: apply safe semver bumps, then list majors for manual review.
-function runUpdate({ npmOutdated, npmErr }) {
+function runUpdate({ npmOutdated, npmErr, rust }) {
   if (npmErr) {
     console.log(
       color.red(
@@ -191,6 +257,25 @@ function runUpdate({ npmOutdated, npmErr }) {
       console.log(color.red(`  npm update failed (${shortErr(e)}) — skipped`));
       // Drop anything we failed to apply so the summary stays accurate.
       applied.length = applied.length - apply.length;
+    }
+  }
+
+  // Rust lockfile: in-range refresh only — cargo update never jumps a major,
+  // so whatever stays behind afterwards is listed for manual review.
+  let rustHeld = null;
+  if (cargoAvailable()) {
+    console.log(color.bold("\nrust lockfile — in-range refresh:"));
+    rustHeld = applyRustUpdates() ? probeRustDeps() : null;
+    if (rustHeld === null) {
+      console.log(color.red("  cargo update failed — skipped"));
+    } else if (rustHeld.length === 0) {
+      console.log(`  ${color.cyan("✓ all rust crates current")}`);
+    } else {
+      for (const r of rustHeld) {
+        console.log(
+          `   ${color.dim("•")} ${pad(r.name, 22)} ${r.current} ${color.dim("→")} ${color.yellow(r.latest)}`
+        );
+      }
     }
   }
 

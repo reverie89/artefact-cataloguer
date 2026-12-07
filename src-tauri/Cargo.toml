@@ -1,6 +1,6 @@
 [package]
 name = "artefact-cataloguer"
-version = "1.4.1"
+version = "1.5.0"
 description = "AI-assisted museum cataloguing desktop app"
 authors = ["Artefact Cataloguer"]
 edition = "2021"
@@ -17,28 +17,25 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = ["protocol-asset"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-fs = "2"
+tauri-plugin-opener = "2"
+semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }
-base64 = "0.22"
+reqwest = { version = "0.13", default-features = false, features = ["json", "multipart", "rustls"] }
+base64 = "0.23"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"] }
-thiserror = "1"
-lancedb = { version = "0.22", default-features = false }
-arrow-array = "56"
-arrow-schema = "56"
+lancedb = { version = "0.42", default-features = false }
+arrow-array = "59"
+arrow-schema = "59"
 csv = "1"
-calamine = "0.31"
+calamine = "0.40"
 blake3 = "1"
 futures = "0.3"
-keyring = { version = "3", default-features = false, features = ["windows-native", "apple-native", "linux-native"] }
 
 [dev-dependencies]
 # `test` exposes `tauri::test` (mock runtime) for the live-pipeline probe
 # (`src/ai/ai_probe.rs`); normal builds never see it.
 tauri = { version = "2", features = ["test"] }
-# Same version keyring pulls in transitively; the probe's keychain-visibility
-# diagnostic walks the kernel keyutils rings directly (descriptions only).
-linux-keyutils = "0.2"
 
 [features]
 # By default Tauri ships a smaller binary without custom protocol overhead we don't need.

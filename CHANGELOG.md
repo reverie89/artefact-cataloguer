@@ -5,11 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.5.0] - 2026-12-07
+
+### Added
+
+- Vocabulary files open as editable tables: each column takes a role from its header (Term, Label, Enrich or unused), rows and cells edit in place with writes straight back to the staged file, sync refuses while problem rows remain and lists them at the top of the editor, and a per-file **Enrich empty cells** pass fills only empty Enrichment cells; legacy `.xls` stays read-only.
+- Custom embedding providers: the embedding list gets its own editor cards and a `custom` API family — the base URL is the full request URL, text and image requests are JSON body templates (`{{input}}`, `{{image}}`, `{{mime}}`), and the reply is auto-detected (OpenAI, Gemini, or a bare vector).
+- Vocab validation always runs: the vision judge adjudicates every controlled-vocabulary field against the full candidate net — no toggle to skip it — and a field whose validation matched nothing stays empty with a note.
+- The vocab term picker is a searchable combobox: candidates are searched server-side per source, AI matches rank first with kind-shaded similarity bars and per-kind swap alternates.
+- The Logs Viewer gains a Pipeline tab: each record's run transcribed as numbered provider calls (method, endpoint, status, duration) with the request/response envelope a click away, next to the Events transcript.
+- Default settings seed museum-ready catalogue fields (Physical Description, Obj./Work type, Place, Material, Technique, Shape) with per-field prompt instructions and counting definitions.
+- The settings header shows the app version, and the About tab's how-to copy matches current behaviour.
 
 ### Changed
 
+- Every row list — results, logs, vocabulary files, the settings card-lists and the key-value panels — renders through one striped table model with the same stripe rule, row expansion and drag-sortable shell.
 - Dependencies: vitest restored to 4.1.12 via `npm audit fix`, clearing two moderate `@vitest/mocker` advisories. The moderate `uuid` advisory under exceljs is deliberately accepted — exceljs calls only no-argument `uuidv4()`, never the vulnerable v3/v5/v6-with-`buf` path, and the only npm-suggested fix is a breaking downgrade to exceljs 3.
+- Dependencies: npm packages are fully current within their semver ranges, and the held-back Rust majors land — reqwest 0.13 (`rustls` feature; 0.13.5 dropped the separate `webpki-roots` feature), base64 0.23, calamine 0.40, and LanceDB 0.42 on Arrow 59; in-range lockfile drift (zstd/zerocopy stack, Windows tooling crates) refreshed. Vocabulary indexes built by an older release may need Flush + Sync to rebuild after the LanceDB upgrade.
+
+### Removed
+
+- Settings import/export buttons; copy `settings.json` between installs to move settings instead (keys always stay in `.env`).
+- The legacy OS-keychain key migration: installs from a pre-`.env` release re-enter their provider keys once. The unused `thiserror` dependency is gone with it.
+
+### Fixed
+
+- Pending settings are flushed to disk when the window closes (a save still in flight no longer dies with the webview), and sync/connection claims stranded by a hard kill are reconciled against on-disk state at startup.
 
 ## [1.4.1] - 2026-10-29
 
@@ -146,3 +167,4 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 [1.3.0]: https://github.com/reverie89/artefact-cataloguer/releases/tag/v1.3.0
 [1.4.0]: https://github.com/reverie89/artefact-cataloguer/releases/tag/v1.4.0
 [1.4.1]: https://github.com/reverie89/artefact-cataloguer/releases/tag/v1.4.1
+[1.5.0]: https://github.com/reverie89/artefact-cataloguer/releases/tag/v1.5.0
