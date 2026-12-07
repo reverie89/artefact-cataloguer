@@ -5,7 +5,7 @@
 [![Tauri 2](https://img.shields.io/badge/Tauri-2-blue.svg)](https://tauri.app)
 [![Rust](https://img.shields.io/badge/Rust-stable-orange.svg)](https://www.rust-lang.org)
 
-**Artefact Cataloguer** is a Tauri 2 desktop app for AI-assisted museum cataloguing — upload an artefact spreadsheet, extract embedded images, run each row through an OpenAI-compatible model for ranked catalogue-field suggestions, review, and export `.xlsx`.
+**Artefact Cataloguer** is a Tauri 2 desktop app for AI-assisted museum cataloguing — upload an artefact spreadsheet, extract embedded images, run each row through your configured AI provider for ranked catalogue-field suggestions, review, and export `.xlsx`.
 
 [https://github.com/user-attachments/assets/2ed51352-cfd9-4e0c-a0e8-6f46385111ab](https://github.com/user-attachments/assets/2ed51352-cfd9-4e0c-a0e8-6f46385111ab)
 
@@ -13,19 +13,24 @@
 
 ## Features
 
-- **AI-assisted field suggestions** — a three-step pipeline (vision LLM → embedding search → optional vision validation) returns per-field picks. Open-ended fields carry a free-text answer; controlled-vocabulary fields carry cosine `similarity`-ranked terms.
+- **AI-assisted field suggestions** — a three-step pipeline (vision LLM → embedding search → vision validation) returns per-field picks. Open-ended fields carry a free-text answer; controlled-vocabulary fields carry cosine `similarity`-ranked terms.
 - **Similarity bars** — each controlled-vocab suggestion is shown with a coloured similarity bar and percentage so reviewers can weight picks at a glance. (Open-ended fields have no similarity — the answer is taken verbatim.)
 - **Controlled vocabularies** — bind one or more term lists (`.csv`/`.xlsx`/`.xls`) to a field; AI output is constrained to allowed terms, validated against the embedding search's candidate net.
-- **Configurable retrieval** — set the candidate "net" count (default 20) and the final "shortlist" count (default 3) per vocab field, and toggle validation (the vision-validation backstop) on or off, all in the Vocabulary Lists tab.
+- **Editable vocab files** — each uploaded list opens as an editable table grouped per file; writes go straight back to the staged file.
+  - Rows, cells and columns are editable; columns are added/removed from the header.
+  - Each column gets a role from its header: **Term** (the identity, one per source), **Label** (dropdown display), **Enrich** (feeds the embedding), or unused.
+  - A source syncs only once every file has its Term column; sync refuses rather than guessing a column.
+  - **Enrich empty cells** runs a per-file guided LLM pass that fills only empty Enrichment cells; non-empty cells are never touched, and the output lives in the file itself, editable like any other row.
+  - Files can be exported as `.csv`/`.xlsx`, downloaded, or removed per file; legacy `.xls` is read-only (export as `.xlsx` to edit).
+- **Configurable retrieval** — the candidate "net" count (default 50) and "shortlist" count (default 3) are global, with per-field overrides in the Cataloguing Fields tab. Validation (the vision judge) always runs.
 - **Embedded-image extraction** — `.xlsx` drawing anchors are mapped to media files and snapped to the nearest data row; images are served via the Tauri asset protocol.
 - **Image lightbox** — full-screen viewer with zoom-in/out/reset and a live percentage readout (local `useImageZoom` hook).
-- **Import & grouped records** — browse or drop one or more `.xlsx` files and each is validated + parsed on the spot: valid records join the results panel immediately (grouped by source file, deletable per row or whole-file); invalid files fail loudly with a per-file reason card.
-- **Queue controls** — a job-queue model: imported records wait as **Ready** (nothing runs on import); the toolbar **Start** queues every Ready record, each row's **Start**/**Retry** queues exactly that record, and **processing starts automatically, FIFO, whenever the queue is non-empty** (one AI call at a time; rows queued mid-run merge in). **Stop** cancels the in-flight rows and returns queued rows to Ready.
-- **Review-friendly results** — expandable rows (toolbar **Expand all / Collapse all** included) with status dots and alternating row shades, searchable field dropdowns, filter + a column-scoped search over results (pick which artefact-file and catalogue columns the search matches), drag-to-reorder vocab/field lists.
-- **Multiple AI providers** — configure several providers, drag them into a preferred order, mark one active, and run a **Test Connection** per provider (fetches the model list).
-- **Settings import/export** — round-trip the settings blob as a zod-validated JSON file.
+- **Import & grouped records** — one or more `.xlsx` files validated and parsed on import; records join the results grouped by source file (see Step 1).
+- **Queue controls** — records wait as **Ready**; the queue drains automatically FIFO, one AI call at a time, with per-row and whole-queue Start/Stop/Retry (see Step 3).
+- **Review-friendly results** — expandable rows with status dots, alternating row shades, searchable field dropdowns, filter + a column-scoped search over results, drag-to-reorder vocab/field lists.
+- **Multiple AI providers** — several vision and embedding providers with drag-to-reorder, one active, and a per-provider **Test Connection** (see Configuring an AI provider).
 - **Theme & zoom** — dark mode (default on) and zoom (0.7–1.5), both persisted.
-- **`.xlsx` export** — export the **done** rows as a native Excel workbook via the save dialog. Each artefact-file column toggled on (default all) becomes a leading column, followed by the catalogue fields; an image column embeds its extracted bytes per row. Cells are sanitized against formula injection (OWASP guidance).
+- **`.xlsx` export** — the **done** rows export as a native workbook with formula-injection sanitization (see Step 4).
 
 ---
 
@@ -35,7 +40,7 @@ Pre-built binaries are on the [Releases page](https://github.com/reverie89/artef
 Windows NSIS installers, Linux AppImage/`.deb` packages, and a portable single-EXE Windows build
 (`*-portable.exe`). The portable exe needs the WebView2 Runtime (preinstalled on Windows 11 and
 updated Windows 10 — there is no installer to set it up) and must be kept in a writable folder,
-since it writes `settings.json` and scratch files next to itself.
+since it writes `settings.json`, the keys' `.env` and scratch files next to itself.
 To run from source:
 
 ```bash
@@ -88,8 +93,14 @@ AI providers are configured **inside the app** under
 
    This drives both the auth scheme and the endpoint paths.
 4. Mark one provider as **active** to route catalogue-field requests through it.
+5. Optionally set **Max requests per minute** (on vision and embedding providers alike): calls to that provider are spaced to stay under it. Independently of the cap, a 429/502/503/504 or connection failure is retried up to 6 times, waiting the reply's `Retry-After` seconds when present and an exponential backoff (5s → 60s) otherwise. An interrupted vocabulary sync resumes from the rows already embedded.
 
-Provider config (base URL, model, etc.) is persisted to the settings store next to the binary via the Rust `load_state` / `save_state` commands (no `localStorage`). **API keys are never written to `settings.json`** — on save they are moved to the OS keychain (Windows Credential Manager / macOS Keychain / Linux secret service) and scrubbed from the file; on load they are reattached from the keychain. A plaintext key found in an older or shared `settings.json` is migrated to the keychain automatically on the first load. Keys still reach only your configured endpoint, never the renderer. Cataloguing
+**Embedding providers** are a second list in the same tab, and must be multimodal (text + image). Each declares its API family — one of:
+- `openai` (any OpenAI-compatible `/embeddings` endpoint)
+- `gemini` (the native `batchEmbedContents` API)
+- `custom` (the base URL is the full request URL, and both calls — texts and image — POST to it as-is with `Authorization: Bearer` or a user-typed auth header. The **Model** is typed on the card and fills `{{model}}` in both bodies. The **Text request** is a JSON body in which a whole-value `{{input}}` becomes the batch of texts as a JSON array; the **Image request** carries `{{image}}`, the artefact image as raw base64, with `{{mime}}` available too. The reply is auto-detected — OpenAI `data[].embedding`, Gemini `embeddings[].values`, a bare vector or an array of them — and must return one vector per input. No model listing and no connection test; Save names the first defect in the request bodies.)
+
+Provider config (base URL, model, etc.) is persisted to the settings store next to the binary via the Rust `load_state` / `save_state` commands (no `localStorage`). **API keys are never written to `settings.json`** — on save they are moved to a `.env` file beside it (one `CHAT__…` / `EMBEDDING__…` line per provider, written atomically and owner-only on Unix; chosen over the OS keychain because its Linux backend is session-scoped and loses keys across reboots) and scrubbed from the file; on load they are reattached. The file is read once at startup, so hand edits apply on the next start. Cataloguing
 requires a real uploaded spreadsheet and a live, active provider — there is no bundled demo data or fallback.
 
 ---
@@ -166,7 +177,7 @@ src-tauri/target/release/bundle/appimage/Artefact Cataloguer_*_amd64.AppImage
 
 ## Architecture
 
-Two layers with a shared contract: a **Rust backend** (`src-tauri/`) and a **React renderer** (`src/`), connected by Tauri commands + events. AI calls run in Rust so API keys never reach the renderer and CORS is a non-issue.
+Two layers with a shared contract: a **Rust backend** (`src-tauri/`) and a **React renderer** (`src/`), connected by Tauri commands + events. AI calls run in Rust, so the renderer never contacts a provider and CORS is a non-issue.
 
 ```text
 src/
@@ -186,7 +197,7 @@ src/
 src-tauri/src/
   lib.rs               command registry + load_state / save_state
   settings.rs          settings.json persistence (keys excepted — see secrets.rs)
-  secrets.rs           OS-keychain storage + scrub/rehydrate on save/load
+  secrets.rs           .env-file key storage + scrub/rehydrate on save/load
   images.rs            write extracted image bytes, asset-protocol serving
   ai.rs                three-step XML pipeline (artefact analysis/extraction +
                        embeddings.rs per-field search + validation)
@@ -198,162 +209,156 @@ src-tauri/src/
 
 ---
 
-#### System overview
+#### Service blueprint
 
-The renderer is untrusted — CSP forces all model egress through the Rust backend, so API keys never leave the trusted process and CORS is a non-issue:
+Boxes are things; arrows are your actions. Everything inside the frame runs locally — the only traffic that leaves the app is the AI traffic to your providers, and all of it goes through reqwest (retries, rate limits).
 
 ```mermaid
 flowchart LR
-    subgraph UI["React renderer (src/) — untrusted"]
-        direction TB
-        UICOMP["Components + reducer state<br/>(app/ · components/ · hooks/)"]
-        BRIDGE["Rust bridge — lib/<br/>store · ai · images · vocab"]
-        UICOMP <--> BRIDGE
+    start(["Start"]):::accent
+    subgraph app["Artefact Cataloguer — runs locally"]
+        setup["Configuration — fields + providers"]
+        vocab["Vocabulary files"]
+        index[("Vector DB")]
+        sheet["Artefact spreadsheet"]
+        rows["Artefact records"]
+        catalogue["AI analysis"]
+        export["Exported .xlsx"]
+    end
+    subgraph providers["Your AI providers"]
+        vision["Vision provider"]
+        embedding["Embedding provider"]
     end
 
-    BRIDGE <-->|"Tauri invoke(cmd) + listen(event)"| GATE
+    start -->|"set up fields + providers"| setup
+    start -->|"import a spreadsheet"| sheet
+    start -->|"add vocabulary files"| vocab
+    sheet -->|"parsed into records"| rows
+    vocab -->|"sync: terms embedded"| index
+    vocab -.->|"optional: enrich"| vision
+    rows -->|"catalogued by AI"| catalogue
+    index -->|"candidate terms"| catalogue
+    catalogue -->|"vision calls"| vision
+    catalogue -->|"embedding calls"| embedding
+    catalogue -->|"done rows"| export
 
-    subgraph RUST["Rust backend (src-tauri/src/) — trusted"]
-        direction TB
-        GATE["Command & event layer<br/>(lib.rs invoke_handler)"]
-        AI["ai.rs — 3-step pipeline<br/>reqwest · rustls-tls"]
-        EMB["embeddings.rs — LanceDB vector store"]
-        VOCAB["vocab_files.rs — calamine parse + staging"]
-        IMAGES["images.rs — scratch bytes + asset protocol"]
-        SETTINGS["settings.rs / secrets.rs<br/>settings.json + keychain scrub"]
-        GATE <--> AI
-        GATE <--> EMB
-        GATE <--> VOCAB
-        GATE <--> IMAGES
-        GATE <--> SETTINGS
-        AI -->|"search_similar"| EMB
-    end
-
-    subgraph FS["Beside the binary (exe_dir)"]
-        direction TB
-        SETTINGS_JSON["settings.json — no API keys"]
-        VOCAB_DB[("vocab_db/vocab_&lt;sourceId&gt;<br/>LanceDB — embedded, no server")]
-        VOCAB_FILES["vocab_files/&lt;sourceId&gt;<br/>(persists across restarts)"]
-        TMP["tmp/…<br/>(wiped on start + quit)"]
-    end
-
-    subgraph EXT["External systems"]
-        direction TB
-        KEYCHAIN["OS keychain<br/>chat::* · embedding::*"]
-        VISION["Chat / Vision provider<br/>openai · anthropic · gemini · custom"]
-        EMBV["Embedding provider (multimodal)<br/>openai · gemini"]
-    end
-
-    SETTINGS --- SETTINGS_JSON
-    EMB --- VOCAB_DB
-    VOCAB --- VOCAB_FILES
-    IMAGES --- TMP
-    SETTINGS <--> KEYCHAIN
-    AI ==>|"model egress — only outbound path"| VISION
-    EMB ==>|"embed_texts + embed_image"| EMBV
+    classDef accent stroke:#4f46e5,stroke-width:2px
+    class start accent
 ```
+
+| Surface | Library |
+|---|---|
+| Import the artefact spreadsheet (parse + image extraction) | exceljs + fflate |
+| Read vocabulary files | calamine |
+| Search index (store + cosine search) | lancedb + arrow |
+| Every AI call (HTTP, retries, rate limits) | reqwest |
+| Image bytes in provider payloads | base64 |
+| Export the results | exceljs |
 
 #### Cataloguing pipeline
 
-Each artefact row is catalogued through a **three-step pipeline** using XML for both the request payload and the response, so the model sees one consistent format:
+Each artefact row is catalogued through a **three-step pipeline** using XML for both the request payload and the response, so the model sees one consistent format.
 
 ```mermaid
 flowchart TD
-    subgraph PREP["Stage 0 — Prep inputs"]
-        XLSX[".xlsx file"]
-        XLSX --> IMG["Embedded drawings<br/>extracted via fflate → disk<br/>(row.imagePath)"]
-        XLSX --> COLS["Configured columns sent to AI<br/>(Image column excluded from record)"]
-        SP["System prompt<br/>+ fixed XML reply contract"]
-        AF["Artefact File tab<br/>per-column guidance"]
-        CF["Cataloguing Fields tab<br/>per-field guidance + type<br/>+ distinct components (0 = unlimited)"]
-        SP --> PROMPT
-        AF --> PROMPT
-        CF --> PROMPT
-        COLS --> PROMPT["Unified prompt text<br/>preamble › column guidance › field enumeration › artefact_file block"]
-        IMG --> IMGDATA["Image bytes<br/>(read from disk, mime guessed)"]
-    end
+    row["Each row"]
+    analyse["Step 1 · Analyse"]
+    dmulti{"Multi-component field?"}
+    judge["Step 2 · Partition judge"]
+    embed["Step 3a · Embed"]
+    index[("Vector DB")]
+    search["Step 3b · Search"]
+    dfit{"Candidates fit?"}
+    validate["Step 4 · Validate"]
+    empty["Field stays empty + a warning"]
+    picks["Validated picks"]
 
-    PROMPT --> VISION
-    IMGDATA --> VISION
-    subgraph S1["Stage 1 — Artefact analysis"]
-        VISION["do_completion · Artefact Analysis<br/>image content block + unified prompt text"]
-        VISION --> UP["UnifiedParse<br/>· extractions (per vocab field;<br/>multi-component fields enumerate components)<br/>· open_values (per open field)"]
-    end
-
-    UP -->|"open field"| OPENRES["Take value verbatim<br/>similarity = none"]
-    UP -->|"vocab field"| PARTDEC
-    PARTDEC{"validationEnabled<br/>AND multi-component field?"}
-    PARTDEC -->|"yes"| PART["Partition call (the judge)<br/>names each field's distinct components<br/>per-field component definitions<br/>quota-free · artefact record included"]
-    PARTDEC -->|"no / failure"| SPLIT["Fallback: split the extraction<br/>on semicolons"]
-    PART --> EMB
-    SPLIT --> EMB
-
-    subgraph S2["Stage 2 · Embedding + retrieval (no LLM)"]
-        EMB["ONE batched embed_texts<br/>over every component text<br/>→ 1 vector per component"]
-        IMGDATA --> IMGEMB["embed_image always<br/>(retry once on network error,<br/>else hard-fail row)"]
-        EMB --> SEARCH
-        IMGEMB --> SEARCH
-        SEARCH["search_similar per component per source<br/>LanceDB cosine · top net_count (default 20)"]
-        SEARCH --> FUSE["fuse_by_max_cosine<br/>merge across sources + text/image"]
-        FUSE --> NET["Per-component candidate groups<br/>top shortlist_count per component"]
-    end
-
-    NET --> VALDEC{"validationEnabled<br/>AND has candidates?"}
-    VALDEC -->|"no"| DIRECT["Top cosine per component<br/>→ same-kind collapse<br/>→ max_components cut + near-duplicate gate"]
-    VALDEC -->|"yes"| VALIDATE
-    subgraph S3["Stage 3 — Validation (optional)"]
-        VALIDATE["do_completion · Vocab Validation<br/>every component group + its candidates<br/>pick ≤ 1 term per group"]
-        VALIDATE --> PICKS["Validated picks → best-group assignment<br/>→ same-kind collapse (logged)<br/>→ max_components cut (logged)<br/>→ ≥ 0.90 near-duplicate gate (logged)"]
-    end
-
-    DIRECT --> RESULT
-    PICKS --> RESULT
-    OPENRES --> RESULT
-    RESULT["CatalogueResult<br/>fieldResults: field → suggestions[ ]<br/>picked (recorded) + alternates (swap choices)"]
+    row --> analyse
+    analyse --> dmulti
+    dmulti -->|"yes"| judge
+    dmulti -->|"no"| embed
+    judge --> embed
+    index -->|"term vectors"| search
+    embed --> search
+    search --> dfit
+    dfit -->|"fits"| validate
+    dfit -->|"nothing fits"| empty
+    validate -->|"validated picks"| picks
 ```
 
-- **Artefact analysis.** Observes the artefact and answers every field in one XML response: a rich `<image_description>`, one `<extraction field="…">` per controlled-vocab field (field-specific text used to search that field's own source), and one `<open_field field="…">` per open-ended field (the free-text answer, used directly). Built from the **Artefact File tab**'s single Override-gated "System Prompt" (persona + output-format preamble); the dynamic per-field XML enumeration and the `<artefact_file>` record are Rust-appended at runtime. The artefact record is delivered as XML, not JSON, for format consistency.
-- **Partition step (validation on, multi-component fields).** A focused vision call — the "judge" — names each field's **distinct components** ("jute body", "synthetic lining") under **per-field component definitions** that pin what "distinct" means per field (Material = substances, never parts or varieties — an all-wood artefact has one material component; Shape = silhouettes; Colour = colour families): the artefact record is included (a cataloguer reads the row's metadata first), and the call is **quota-free** — the field's *Distinct components* number never reaches the prompt, so the model can't pad to a quota it was never shown. If it fails, the run warns and falls back to splitting the field's `<extraction>` on semicolons (the per-field guidance asks for exactly that). Components that are near-identical in embedding space (≥ 0.90 mutual cosine) are merged before searching, first kept.
-- **Embedding step (per-component).** Every component text is embedded in one batched call, and the artefact image alongside it (embedding providers must be multimodal — text + image; an image-embed failure hard-fails the row after one retry). Each component vector (and the image vector) is searched against the field's synced LanceDB tables; hits fuse by **max cosine similarity**, and the top `shortlist count` candidates become that component's group. Per-component retrieval replaces the old single-vector search whose flat candidate pile produced lookalike picks ("rectangular" + "rectangular cuboid").
-- **Validation (optional, toggleable).** One batched call, threaded and trimmed onto artefact analysis (image re-sent). **Every** component group is presented with its candidate **terms** (pure strings — no cosine, no thesaurus); the vision model picks **at most one term per component**, verbatim (a hallucination guard in Rust drops any term not in a group), and may skip a group that doesn't fit or that duplicates another. If nothing fits, the field stays **empty + warning** — a controlled-vocab field can only ever receive values that exist in its source.
-- **Distinct components (per vocab field).** How many terms may be recorded: 1 (default) = only the top match; 2+ = one pick per distinct component, with the N **strongest-validated** picks recorded; 0 = unlimited. The number is a cap applied in Rust **after** validation — the partition prompt never sees it, so there is nothing to pad to — and every dropped pick is logged ("kept best 3 of 5 validated picks"). First, a **same-kind collapse** uses the vocabulary's own parent qualifiers: a pick that is a variety of another picked term ("oak (wood)" beside "wood (plant material)") is dropped in favour of the generic. Afterwards a ≥ 0.90 embedding gate merges near-synonym picks ("hand weaving" vs "weaving") — conservative by design: hue-family collapses like crimson → red stay a judgment for the perceiver and your per-field prompts (e.g. "Record at their basic level."). Every recorded suggestion is pre-selected in the review row for multi-component fields. **Swap choices:** the review dropdown also lists each kind's shortlisted candidates — as many as the **Vocab shortlist count** admits — as unpicked alternates with their cosine bars, so a 1-distinct-component field still shows its runner-ups (e.g. "wood, rattan, hardwood"); only the picked suggestions are ever recorded. Rows are **shaded by kind** — a kind's pick and its alternates share one generated hue (golden-angle rotation, no repetition ceiling), and hovering names the group. Kinds shown = kinds recorded: if fewer kinds survive than the cap allows, only those kinds' rows appear, and a kind folded by the same-kind collapse shades under the kind it merged into.
-- **Similarity.** Controlled-vocab picks carry `similarity = cosine` (grounded in vector distance, not the model's self-reported guess); open-ended fields have no similarity. When validation overrides a poor embedding match, that pick's similarity stays low — an honest signal that the vision model overrode a weak embedding.
-- **No thesaurus tiebreak.** Candidate ranking is the embedding's alone; final selection is validation's. The `Thesaurus` vocab column still feeds embedding text at sync time (useful for embedding quality) but is never surfaced to the LLM.
-- **Optional prompts.** An empty per-column or per-field prompt is **omitted** from the prompt rather than emitted as a blank line.
-- **Cancel/Stop** drops the in-flight `reqwest` future at any point (real socket close), resolving the call with a cancel sentinel the renderer distinguishes from a genuine failure.
+Suppose you have the following from your spreadsheet import:
+| Where | Setting | Value |
+|---|---|---|
+| Input | Title | "Brass tray with walnut inlay" |
+| Input | Photo | an embedded image (the tray itself) |
 
-The unified System Prompt is editable (Override-gated) and previewable in Settings → Artefact File; per-field prompts live in Settings → Cataloguing Fields. The exact artefact-analysis prompt is assembled by the same Rust builder the live call uses, so the preview can't drift.
+You defined retrieval settings as:
+| | Initial net count | AI shortlist count |
+|---|---|---|
+| | 50 | 3 |
+| Used by | Step 1, Step 4 | Sliced to top 3 for you to consider |
 
-##### Decision: resolving controlled-vocabulary fields
+You want to catalogue the record into three fields:
 
-Three routes were considered for how vocab fields are resolved:
+Field 1 (Description):
 
-1. **Pure embedding, no LLM** — one global description vector → cosine search → top-N. Rejected: a global vector isn't field-specific, which produced poor matches (e.g. "u-shape" for a circular object).
-2. **Per-field embedding + optional LLM validation** *(selected)* — each vocab field's own extraction is embedded (the primary fix), then an optional, toggleable vision LLM call (validation) rejects embedding false-positives using the image. The LLM only picks from the candidate net (no hallucination); similarity stays cosine-grounded. When validation is off, cosine top-N is used directly.
-3. **LLM self-reported confidence** — let validation both pick and score confidence. Rejected: model self-reported confidence is poorly calibrated; cosine is a grounded, measurable signal.
+| Where | Value |
+|---|---|
+| Type | Open-ended |
+| Prompt instruction | "Make a physical description" |
 
-The selected route is **(2)**: it fixes the root cause of poor matches (per-field embedding) while keeping an optional vision backstop, and grounds similarity in cosine.
+Field 2 (Material):
 
-**Stack:** Tauri 2 (Rust backend + WebView2 frontend) · React 19 + TypeScript · shadcn/ui (new-york) + Tailwind CSS v4 + Radix · ExcelJS · `fflate` · `zod` · `@dnd-kit` · `reqwest` + `tokio` + `serde` (Rust) · `lucide-react` icons.
+| Where | Value |
+|---|---|
+| Type | Controlled vocab |
+| Max components (if there are different kinds) | 2 |
+| Vocab source | materials |
+| Prompt instruction | "Record the materials at their basic level" |
 
-**Runtime files:** settings live in `<exe_dir>/settings.json` (one blob: settings, dark-mode flag, zoom) read/written via the Rust `load_state` / `save_state` commands — no `tauri-plugin-store`, no `localStorage`. **API keys are stored in the OS keychain**, not in `settings.json`: `save_state` moves them to the keychain and scrubs the file; `load_state` reattaches them (migrating any plaintext key from an older/shared file on first load). This means a `settings.json` shared between machines carries provider config but **not** their keys — recipients must re-enter keys. Extracted images unpack from the `.xlsx` zip into `<exe_dir>/tmp/artefact-cataloguer/<session>/…`; the whole subtree is wiped on app **start** and on app **quit**.
+Field 3 (Work type):
+
+| Where | Value |
+|---|---|
+| Type | Controlled vocab |
+| Max components (if there are different kinds) | 1 |
+| Vocab source | work-types |
+| Prompt instruction | "Name the object's type" |
+
+Here's what happens on the pipeline per record:
+| # | Step | Served by | AI calls | Why | Input (mock) | Output (mock) |
+|---|---|---|---|---|---|---|
+| 1 | Analyse | Vision provider | 1 | Instruct model to act as a specific persona, use the spreadsheet's record inputs and parse its response into specific output format | image + assembled prompt:<br>`You are an experienced museum cataloguing assistant…`<br>`Reply with one <image_description> block, then one block per field, in this order, using the field names exactly. Do not add prose, explanations, or code fences:`<br>`<image_description>(a rich, evidence-based description of the artefact)</image_description>`<br>`<open_field field="Description">Make a physical description</open_field>`<br>`<extraction field="Material">Record the materials at their basic level. name each distinct component…</extraction>`<br>`<extraction field="Work type">Name the object's type</extraction>` | XML reply:<br>`<image_description>a brass tray with a walnut inlay and a felt-lined interior</image_description>`<br>`<open_field field="Description">a small brass tray with a walnut inlay and a felt-lined interior</open_field>`<br>`<extraction field="Material">brass body with engraved rim, walnut inlay on the lid, felt liner, walnut and brass</extraction>`<br>`<extraction field="Work type">tray</extraction>` |
+| 2 | Partition judge | Vision provider | +1 | Judge re-examines the image to reduce risk of poisoning from step-1. On failure, fall back to splitting step-1's extraction on semicolons. | image + `Name the distinct parts of this artefact for Material` | Material: `walnut inlay`, `brass body`, `felt liner`<br>Work type: skipped |
+| 3a | Embed | Embedding provider | 2 | Convert terms into vectors for step-3b | Call 1 (batched terms):<br>`["walnut inlay", "brass body", "felt liner", "tray"]`<br><br>Call 2 (embed_image):<br>`<base64 image>` | Call 1: `Vec<Vec<f32>>` struct<br>`[`<br>`  [0.02, -0.11, …],   // "walnut inlay"`<br>`  [0.18,  0.04, …],   // "brass body"`<br>`  [0.15,  0.26, …],   // "felt liner"`<br>`  [0.09,  0.31, …],   // "tray"`<br>`]`<br><br>Call 2: `Vec<f32>` struct<br>`[0.13, -0.07, …]` |
+| 3b | Search | Vector DB | 0 | Search vector DB for cosine similarity.<br><br>Top-k is 50 (Initial net count), so only top 50 is kept | term vectors × sources (per component)<br>`<text query> against all (<term> + <enrichment, optional>) in vocab list` → `cosine`<br>`walnut inlay`<br>→ `walnut` + `temperate hardwood with a fine, close grain, prized for veneers and inlay…` → `0.91`<br>→ `hickory` + `tough North American hardwood…` → `0.70`<br>→ `chestnut` → `pale brown hardwood…` → `0.66`<br><br>image vector × sources (once, cached)<br>`<image against all terms in vocab list>`<br>- `walnut` → `(0.84)`<br>- `hickory` → `(0.12)`<br>- `chestnut` → `(0.09)`<br>…<br><br>2. fuse: a candidate seen by both modalities keeps its HIGHER cosine<br>`walnut (text 0.91, image 0.84)` → `0.91`<br>`hickory (text 0.70, image 0.12)` → `0.70`<br>`chestnut (text 0.66, image 0.09)` → `0.66` | component `walnut inlay`:<br>`walnut` → `0.91`<br>`hickory` → `0.70`<br>`chestnut` → `0.66`<br>…(to 50)<br><br>component `brass body`:<br>`brass` → `0.94`<br>`bronze` → `0.82`<br>…(to 50)<br><br>component `felt liner`:<br>`felt` → `0.89`<br>`wool` → `0.52`<br>…(to 50)<br><br>component `tray`:<br>`tray` → `0.88`<br>`platter` → `0.59`<br>…(to 50) |
+| 4 | Validate | Vision provider | 1 |  Continued from step-1 output | `[Material] extracted: "brass body with engraved rim, walnut inlay on the lid, felt liner, walnut and brass"`<br>`guidance: Record the materials at their basic level`<br>`selection: multiple — pick at most one term per component group: the top match for each distinct component. If two groups describe the same aspect of the artefact, pick for one and skip the other; a group with no fitting candidate is simply skipped component "walnut inlay" candidates:`<br>`- walnut: temperate hardwood with a fine, close grain, prized for veneers and inlay…`<br>`- hickory: tough North American hardwood…`<br>`- chestnut: pale brown hardwood…`<br>`component "brass body" candidates:`<br>`- brass: copper–zinc alloy, yellow, polishable…`<br>`- bronze: copper–tin alloy, darker and harder…`<br>`component "felt liner" candidates:`<br>`- felt: textile of matted, compressed fibres…`<br>`- wool: soft animal fibre…`<br>`[Work type] extracted: "tray"`<br>`guidance: Name the object's type selection: single — pick only the top one term`<br>`candidates:`<br>`- tray: flat, shallow open receptacle…`<br>`- platter: large, flat serving plate…`<br><br>`Pick terms VERBATIM from each field's candidate list — do not invent, reword, or merge terms. Pick at most one term per component group, honoring each field's selection line (single fields get exactly one pick, the top one). Skipping a group is correct when nothing in it fits, or when another group of the same field already covers that kind — different terms can still be one kind: pick for the group that fits best and skip the rest — fewer picks than groups is correct, never pad. If none of a field's candidates fit the artefact, emit an empty <validated> block for it.`<br><br>`Reply ONLY with, one block per field in the order above:`<br>`<validated field="{Field Name}"><pick term="{verbatim candidate term}" /></validated>` | `<validated field="Material"><pick term="walnut" /><pick term="brass" /><pick term="felt" /></validated>`<br><br>`<validated field="Work type"><pick term="tray" /></validated>` |
+|  | Post Validation | Rust | 0 | The validated picks from step-4 + their cosine from step 3-b | | Best-group assignment → same-kind collapse → Max Component cap → near-duplicate gate<br><br>`brass body` → `'brass' (0.94)` recorded<br>`walnut inlay` → `'walnut' (0.91)` recorded<br><s>`felt liner` → `'felt' (0.89)`</s> dropped by the Max Components cap (2)<br><br>Work type: `tray` → `'tray' (0.88)` recorded |
+
+The complete, normative shape — stage boundaries, concurrency, fallback, fusion, result structure — lives in [`docs/architecture/pipeline.md`](docs/architecture/pipeline.md). Where settings, keys, vocab files and scratch images live on disk: [`docs/architecture/architecture.md`](docs/architecture/architecture.md) → On-disk layout.
+
+### Documentation
+
+Beyond this README, [`docs/`](docs/README.md) carries the guides, one folder per topic: [`manual.md`](docs/manual/manual.md) (using the app day to day: settings tabs, syncing vocabulary, export, troubleshooting), [`architecture.md`](docs/architecture/architecture.md) (trust model, state flow, module map, on-disk layout), [`pipeline.md`](docs/architecture/pipeline.md) (the cataloguing pipeline's normative shape), and [`commands.md`](docs/architecture/commands.md) (the Tauri command and event reference). The design system and its decision log are catalogued in [`docs/design/`](docs/design/README.md).
 
 ### Code conventions
 
-The codebase follows **KISS · DRY · SOLID · YAGNI**. The full ruleset — including file-placement guidance, the shared-helper policy, design-token usage, the backend contract, and icon usage — lives in [`AGENTS.md`](AGENTS.md). Read it before contributing.
+The codebase follows **KISS · DRY · SOLID · YAGNI**. The full ruleset — including file-placement guidance, the shared-helper policy, design-token usage, the backend contract, and icon usage — lives in [`AGENTS.md`](AGENTS.md) and the per-area guides it links under [`docs/`](docs/README.md). Read it before contributing.
 
 ### Security hardening
 
 The renderer is treated as untrusted throughout (per AGENTS.md). Notable controls:
 
-- **API keys** live in the **OS keychain**, never in `settings.json` (see Runtime files above).
+- **API keys** live in the **`.env` file** beside the binary, never in `settings.json`; a settings file copied to another machine carries no keys (see Runtime files above).
 - **Path traversal** is blocked on every Rust command that takes a path/id from the renderer — `validate_path_segment` (rejects `..`, separators, drive letters; requires `file_name() == raw`) and `validate_scratch_path` (canonicalize + prefix-check).
 - **Image-path reads** in `catalogue_artefact` are confined to the scratch dir; the renderer cannot read arbitrary files.
+- **Provider base URLs** are validated Rust-side before every request (`validated_base_url`): must parse as http(s), no embedded `user:pass` credentials, plain `http` allowed only for localhost/LAN hosts, and the shared client's redirect policy refuses any hop outside that set (no https→http downgrades) — a hijacked or shared settings file cannot ship the key in plaintext. A hand-edited `settings.json` with a bad URL fails at request time instead of resetting settings.
+- **LLM open-field answers** are stripped of control characters (newlines kept) and capped at 20,000 characters, with a logged truncation warning — injected bulk text can't ride silently into the export.
 - **CSP** locks `connect-src` to `'self'` + the Tauri IPC bridge, so the renderer cannot make direct outbound network requests — all egress goes through Rust.
 - **Export** is sanitized against formula injection: cells beginning with `= + - @` or TAB/CR are prefixed with `'` so spreadsheet apps treat them as text (OWASP guidance).
 - **Prompt construction** escapes user-controlled text in XML contexts (`xml_escape_attr` for attribute values, `xml_escape_text` for element content) so a field/column name containing `"` can't break the prompt's structure. (Prompt-injection itself cannot be fully prevented by escaping — the LLM can still be steered by data it reads — but structural corruption is blocked.)
 
-**Known gaps (not yet hardened):** the configured `baseUrl` is not validated against SSRF (a malicious or imported `settings.json` could repoint the app at an attacker server and exfiltrate the key); open-ended field values returned by the LLM have no allowlist (a hijacked open field can carry arbitrary text into the export, though the export sanitization above neutralizes formula injection).
+**Residual (by design):** validation bounds scheme, format and redirects — not destination trust. Any `https://` address you enter a key against is taken on faith, so only add keys to base URLs you actually trust; a settings file shared by someone else can carry their URL.
 
 ---
 

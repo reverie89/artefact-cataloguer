@@ -38,3 +38,4 @@ src-tauri/gen
 /settings.json
 /.env
 /.env.tmp
+.diagrams/
