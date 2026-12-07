@@ -1,39 +1,6 @@
-import { Loader2, Check, Save, X } from "lucide-react";
-import { Button } from "@/components/ui/button";
+import { Loader2, Check, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { SaveState } from "./SaveActions.types";
-
-interface SettingsSaveActionsProps {
-  status: SaveState;
-  onSave: () => void;
-  disabled?: boolean;
-  savingLabel?: string;
-  /** When true the card is clean: the Save button stays visible (the action
-   *  row's geometry never shifts) but disabled — a saved card shows an inert
-   *  Save in place instead of an invisible reserved gap that eats clicks. */
-  clean?: boolean;
-  /** Skip rendering the inline SaveStatus (e.g. when the consumer places the
-   *  status elsewhere in the row). */
-  hideStatus?: boolean;
-}
-
-export function SettingsSaveActions({ status, onSave, disabled = false, savingLabel = "Saving...", clean = false, hideStatus = false }: SettingsSaveActionsProps) {
-  const saving = status === "saving";
-  return (
-    <>
-      {!hideStatus && <SaveStatus status={status} />}
-      <Button
-        onClick={onSave}
-        disabled={clean || disabled || saving}
-        className="min-w-28"
-        size="sm"
-      >
-        {saving ? <Loader2 className="size-3 animate-spin" /> : <Save className="size-3" />}
-        <span>{saving ? savingLabel : "Save"}</span>
-      </Button>
-    </>
-  );
-}
 
 /** Normalized status kind shared by every status indicator. Domains map their
  *  own state into this (e.g. save's "saving" and connection's "testing" both
@@ -52,9 +19,9 @@ export function StatusIndicator({ state, message, className, title }: { state: S
       title={title}
       className={cn(
         "inline-flex h-9 items-center gap-2 text-sm",
-        state === "ok" && "text-emerald-600 dark:text-emerald-400",
+        state === "ok" && "text-success",
         state === "err" && "text-destructive",
-        state === "busy" && "text-amber-600 dark:text-amber-400",
+        state === "busy" && "text-warning",
         !state && "text-muted-foreground invisible",
         className
       )}

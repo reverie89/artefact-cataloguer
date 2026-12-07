@@ -20,6 +20,7 @@ import {
   SheetTitle,
 } from "@/components/ui/sheet";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Textarea } from "@/components/ui/textarea";
 
 interface Props {
   open: boolean;
@@ -31,7 +32,7 @@ interface Props {
   description?: ReactNode;
 }
 
-/** Default descriptive copy for the cataloguing (Call 2) preview. */
+/** Default descriptive copy for the prompt preview. */
 const DEFAULT_DESCRIPTION = (
   <>
     The exact message sent to your AI provider for each parsing job, including all hardcoded
@@ -87,11 +88,11 @@ export function PromptPreviewSheet({ open, onClose, build, description = DEFAULT
           </Alert>
         )}
 
-        <textarea
+        <Textarea
           readOnly
           value={loading ? "Building prompt preview…" : prompt}
           spellCheck={false}
-          className="bg-background text-foreground mt-4 min-h-[300px] flex-1 rounded-md border p-3 font-sans text-[13px] leading-relaxed resize-none focus:outline-none"
+          className="bg-background mt-4 min-h-[300px] flex-1 resize-none p-3 text-[13px] leading-relaxed"
         />
       </SheetContent>
     </Sheet>

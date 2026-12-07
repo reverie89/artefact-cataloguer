@@ -11,11 +11,11 @@ interface Props {
 /** Host for the "Model Providers" tab. The tab covers two distinct provider
  *  kinds — vision (chat) models and embedding models — each rendered as its own
  *  section so the per-kind UIs and drafts stay independent. The end-to-end
- *  pipeline diagram lives in `README.md` ("Cataloguing pipeline") rather than
- *  in-app; see AGENTS.md for the rule that keeps it in sync. */
+ *  pipeline diagram lives in `docs/architecture/pipeline.md` rather than
+ *  in-app; see docs/plans/plans.md for the rule that keeps it in sync. */
 export function ModelProvidersTab({ state, actions }: Props) {
   return (
-    <div className="flex flex-col gap-6">
+    <div className="flex flex-col gap-2.5">
       <VisionProvidersSection state={state} actions={actions} />
       <EmbeddingProvidersSection state={state} actions={actions} />
     </div>

@@ -32,7 +32,7 @@ describe("ArtefactFileTab System Prompt reset", () => {
     const user = userEvent.setup();
     const updateSpy = vi.fn();
     const editingSpy = vi.fn();
-    renderWith({ contractEditing: true }, makeActions(updateSpy, editingSpy));
+    renderWith({ promptEditing: true }, makeActions(updateSpy, editingSpy));
 
     await user.click(screen.getByRole("button", { name: "Reset to default" }));
     expect(updateSpy).toHaveBeenCalledWith(_DEF_ARTEFACT_ANALYSIS_SYSTEM_PROMPT_INSTRUCTION);

@@ -1,10 +1,10 @@
-import { AlertCircle, FileSpreadsheet, Loader2, Upload, X } from "lucide-react";
+import { FileSpreadsheet, Loader2, Upload } from "lucide-react";
 import type { AppActions } from "../../app/actions";
 import type { AppState } from "../../app/state";
 import type { UploadFile } from "../../app/state";
 import { _DEF_AF } from "../../app/defaults";
-import { Button } from "@/components/ui/button";
-import { Card } from "@/components/ui/card";
+import { SectionLabel } from "@/components/common/SectionLabel";
+import { DestructiveBanner } from "@/components/common/DestructiveBanner";
 import { cn } from "@/lib/utils";
 
 interface Props {
@@ -19,11 +19,10 @@ export function UploadPanel({ state, actions }: Props) {
   const hasTraffic = importing.length > 0 || rejected.length > 0;
 
   return (
-    <div className="bg-card border-b flex min-h-30 shrink-0 flex-col overflow-y-auto h-[var(--split-h)]">
-      <div className="pt-3 px-5">
-        <div className="text-muted-foreground text-xs font-semibold uppercase tracking-[0.12em]">
-          Artefact File
-        </div>
+    <div className="bg-card border-b flex min-h-30 shrink-0 flex-col overflow-y-auto h-[var(--split-h)] pt-3 px-5">
+      <SectionLabel compact>
+        Artefact File
+      </SectionLabel>
         <div
           onClick={actions.onUploadClick}
           onDragOver={actions.onDragOver}
@@ -59,7 +58,6 @@ export function UploadPanel({ state, actions }: Props) {
             </div>
           )}
         </div>
-      </div>
     </div>
   );
 }
@@ -82,31 +80,16 @@ function ImportingChip({ file }: { file: UploadFile }) {
 // and the required-columns reference.
 function ImportErrorCard({ file, reqCols, onDismiss }: { file: UploadFile; reqCols: string; onDismiss: () => void }) {
   return (
-    <Card className="bg-destructive/10 border-destructive/20 mb-2 rounded-md py-2.5">
-      <div className="flex items-start gap-1.25 px-3">
-        <AlertCircle className="text-destructive mt-0.5 size-3 shrink-0" />
-        <div className="flex-1">
-          <div className="text-destructive text-[13px] font-semibold">{file.name} — not imported</div>
-          {file.errors.map((err, i) => (
-            <div key={i} className="text-destructive pl-1 mb-0.5 text-sm">· {err.message}</div>
-          ))}
-          <div className="text-muted-foreground mt-1.5 border-destructive/20 border-t pt-1.5 text-[13px]">
-            Required columns: <span className="text-foreground text-[13px]">{reqCols}</span>
-          </div>
+    <DestructiveBanner onDismiss={onDismiss} dismissLabel={`Dismiss ${file.name}`} className="mb-2">
+      <div>
+        <div className="text-[13px] font-semibold">{file.name} — not imported</div>
+        {file.errors.map((err, i) => (
+          <div key={i} className="pl-1 mb-0.5 text-sm">· {err.message}</div>
+        ))}
+        <div className="text-muted-foreground mt-1.5 border-destructive/20 border-t pt-1.5 text-[13px]">
+          Required columns: <span className="text-foreground">{reqCols}</span>
         </div>
-        <Button
-          onClick={(e) => {
-            e.stopPropagation();
-            onDismiss();
-          }}
-          variant="ghost"
-          size="icon"
-          aria-label={`Dismiss ${file.name}`}
-          className="text-muted-foreground hover:text-destructive -mt-1 -mr-1 size-6"
-        >
-          <X className="size-3" />
-        </Button>
       </div>
-    </Card>
+    </DestructiveBanner>
   );
 }

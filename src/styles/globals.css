@@ -8,6 +8,13 @@
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
   --radius-xl: calc(var(--radius) + 4px);
+  /* In-flight sweep (animate-shimmer) — Pipeline tab's active node and the
+     results row's processing strip. The lone custom keyframe — every other
+     animation is a tw-animate-css utility; see the pipeline-shimmer decision
+     in docs/design/decisions.md.
+     Deliberately slow: the sweep reads as a calm "work in progress" cue, not
+     a spinner. */
+  --animate-shimmer: shimmer 3s linear infinite;
   --color-background: var(--background);
   --color-foreground: var(--foreground);
   --color-card: var(--card);
@@ -23,6 +30,8 @@
   --color-accent: var(--accent);
   --color-accent-foreground: var(--accent-foreground);
   --color-destructive: var(--destructive);
+  --color-warning: var(--warning);
+  --color-success: var(--success);
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);
@@ -33,7 +42,8 @@
   Dark is the app default: App.tsx adds the .dark class to <html> unless the
   user has toggled to light. Tokens are the canonical shadcn indigo OKLCH set,
   with one documented deviation: .dark lifts primary lightness for contrast
-  (see the --primary comment below and docs/DESIGN_SYSTEM.md §5).
+  (see the --primary comment below and the dark-mode-primary decision in
+  docs/design/decisions.md).
 */
 :root {
   /* Split-pane dimension: the upload panel's fixed height, resized by the
@@ -63,6 +73,12 @@
   --accent: oklch(0.967 0.001 286.375);
   --accent-foreground: oklch(0.21 0.006 285.885);
   --destructive: oklch(0.577 0.245 27.325);
+  /* Status hues for warning (busy/stale/unsaved) and success (ok/done):
+     the amber/emerald the raw-palette classes used to carry per-file with
+     hand-paired `dark:` variants. Light tracks amber-600/emerald-600 for
+     text contrast on the light card; dark tracks amber-400/emerald-400. */
+  --warning: oklch(0.666 0.179 58.318);
+  --success: oklch(0.596 0.145 163.225);
   --border: oklch(0.92 0.004 286.32);
   --input: oklch(0.92 0.004 286.32);
   --ring: oklch(0.546 0.245 262.881);
@@ -79,7 +95,7 @@
      indigo is identical across themes, and the mid-tone is low-contrast
      when primary is used as text on the dark card (dropdown selections,
      chevrons, confidence bars). --ring tracks it so accents don't drift.
-     See docs/DESIGN_SYSTEM.md §5. */
+     See the dark-mode-primary decision in docs/design/decisions.md. */
   --primary: oklch(0.62 0.24 262.881);
   --primary-foreground: oklch(0.97 0.014 254.604);
   --secondary: oklch(0.274 0.006 286.033);
@@ -89,6 +105,8 @@
   --accent: oklch(0.274 0.006 286.033);
   --accent-foreground: oklch(0.985 0 0);
   --destructive: oklch(0.704 0.191 22.216);
+  --warning: oklch(0.828 0.189 84.429);
+  --success: oklch(0.765 0.177 163.223);
   --border: oklch(1 0 0 / 10%);
   --input: oklch(1 0 0 / 15%);
   --ring: oklch(0.62 0.24 262.881);
@@ -100,5 +118,16 @@
   }
   body {
     @apply bg-background text-foreground;
+  }
+}
+
+/* Background-position sweep for the shimmer overlay: a wide gradient slides
+   across the element it's applied to (element sets bg-[length:200%_100%]). */
+@keyframes shimmer {
+  from {
+    background-position: 200% 0;
+  }
+  to {
+    background-position: -200% 0;
   }
 }

@@ -4,20 +4,18 @@ import { useCallback, useEffect, useRef, useState } from "react";
  * From-scratch zoom/pan engine for the image lightbox. Owns `{scale, tx, ty}`
  * as plain React state so the % readout is always correct (the source of truth),
  * the image is always centered (CSS flexbox + transform-origin: center), and
- * zoom is smooth (a transition on the transform). Ported from linkii — no zoom
- * library is used because owning the transform state directly is both simpler
- * and reliable (KISS).
+ * zoom is smooth (a transition on the transform). No zoom library — owning the
+ * transform state directly is simpler and reliable (KISS).
  */
 
 /** Lower bound is fixed at 1 — zooming out below the natural fit is meaningless. */
 const MIN_SCALE = 1;
-const DEFAULT_MAX_SCALE = 10;
+/** Upper bound is fixed at 10 (1000%). */
+const MAX_SCALE = 10;
 /** Multiplier per wheel notch / button press. */
 const STEP_FACTOR = 1.2;
 
 interface UseImageZoomOptions {
-  /** Maximum zoom. Defaults to 10 (1000%). */
-  max?: number;
   /**
    * Whether the <img> is currently mounted/interactive. The non-passive wheel
    * listener is (re)attached only while enabled, because the image mounts
@@ -65,7 +63,7 @@ interface UseImageZoomResult {
 }
 
 export function useImageZoom(options: UseImageZoomOptions = {}): UseImageZoomResult {
-  const { max = DEFAULT_MAX_SCALE, enabled = true, resetKey } = options;
+  const { enabled = true, resetKey } = options;
   const [scale, setScale] = useState(1);
   const [tx, setTx] = useState(0);
   const [ty, setTy] = useState(0);
@@ -121,8 +119,8 @@ export function useImageZoom(options: UseImageZoomOptions = {}): UseImageZoomRes
   } | null>(null);
 
   const clampScale = useCallback(
-    (next: number) => Math.min(Math.max(next, MIN_SCALE), max),
-    [max],
+    (next: number) => Math.min(Math.max(next, MIN_SCALE), MAX_SCALE),
+    [],
   );
 
   /**
@@ -309,7 +307,7 @@ export function useImageZoom(options: UseImageZoomOptions = {}): UseImageZoomRes
   }, []);
 
   return {
-    max,
+    max: MAX_SCALE,
     scale,
     tx,
     ty,

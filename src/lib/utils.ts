@@ -14,3 +14,9 @@ export function formatDuration(ms?: number): string {
   if (ms < 1000) return `${ms}ms`;
   return `${(ms / 1000).toFixed(1)}s`;
 }
+
+/** A 0–1 fraction as a rounded whole percent ("82%") — the one formatter for
+ *  similarity bars, progress fills and zoom readouts. */
+export function formatPercent(fraction: number): string {
+  return `${Math.round(fraction * 100)}%`;
+}

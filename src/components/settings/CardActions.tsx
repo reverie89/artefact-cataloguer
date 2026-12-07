@@ -1,7 +1,7 @@
-import { Trash2 } from "lucide-react";
+import { Loader2, Save, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import type { SaveState } from "./SaveActions.types";
-import { SettingsSaveActions, SaveStatus } from "./SaveActions";
+import { SaveStatus } from "./SaveActions";
 
 interface CardActionsProps {
   /** Whether this card has unsaved edits. Gates the Save/Discard buttons'
@@ -11,8 +11,6 @@ interface CardActionsProps {
   onSave: () => void;
   /** Persist status shown at the far left of the action row. */
   status: SaveState;
-  /** Discard button label — "Cancel" reads better on some cards. */
-  discardLabel?: string;
   /** Per-card delete. When provided, a destructive "Delete" button renders in
    *  the action row (left of Discard). Omit on cards with no delete affordance
    *  (e.g. the System Instructions / Output Contract prose cards). The
@@ -35,7 +33,7 @@ interface CardActionsProps {
  * row's geometry never shifts, and a saved card has no invisible reserved
  * gap where clicks land on nothing.
  */
-export function CardActions({ dirty, onDiscard, onSave, status, discardLabel = "Discard", onDelete, deleteLabel = "Delete", errorMessage }: CardActionsProps) {
+export function CardActions({ dirty, onDiscard, onSave, status, onDelete, deleteLabel = "Delete", errorMessage }: CardActionsProps) {
   const saving = status === "saving";
   return (
     <div className="flex items-center gap-2">
@@ -52,9 +50,17 @@ export function CardActions({ dirty, onDiscard, onSave, status, discardLabel = "
         variant="ghost"
         size="sm"
       >
-        {discardLabel}
+        Discard
       </Button>
-      <SettingsSaveActions status={status} onSave={onSave} clean={!dirty} hideStatus />
+      <Button
+        onClick={onSave}
+        disabled={!dirty || saving}
+        className="min-w-28"
+        size="sm"
+      >
+        {saving ? <Loader2 className="size-3 animate-spin" /> : <Save className="size-3" />}
+        <span>{saving ? "Saving..." : "Save"}</span>
+      </Button>
     </div>
   );
 }

@@ -1,8 +1,11 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
+import { getVersion } from "@tauri-apps/api/app";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 
 import { initialState, reducer } from "./app/state";
+import { createCloseFlushHandler } from "./lib/closeFlush";
 import { loadState, makeDebouncedSaver, type DebouncedSaver } from "./lib/store";
 import { useActions } from "./app/actions";
 import { TopBar } from "./components/main/TopBar";
@@ -11,6 +14,7 @@ import { SettingsScreen } from "./components/settings/SettingsScreen";
 import { LogsViewer } from "./components/main/LogsViewer";
 import { useConfirmDelete } from "./hooks/useConfirmDelete";
 import { pushLog, type LogVerbose } from "./lib/logs";
+import { checkForUpdate, updateIsNewer } from "./lib/updateCheck";
 
 /** A cataloguing-pipeline stage emitted by Rust onto the "ac-logs" event.
  *  Carries artefact-analysis, partition and validation call stages from
@@ -44,6 +48,10 @@ const ARTEFACT_ANALYSIS_STAGE_LABEL: Record<string, string> = {
 
 export default function App() {
   const [state, dispatch] = useReducer(reducer, initialState);
+  // Whether a newer release is known (from the persisted flag or a fresh
+  // check). Rendered as the Settings-header badge; the version itself never
+  // travels with the flag, so it can't go stale on screen.
+  const [updateAvailable, setUpdateAvailable] = useState(false);
 
   // Keep a ref so the saver and the queue drainer's getState() always read
   // the latest bundle. useLayoutEffect, not useEffect, so the mirror is in
@@ -68,6 +76,38 @@ export default function App() {
   }, []);
   const persist = useMemo(() => ({ schedule: scheduleSave, flush: flushSave }), [scheduleSave, flushSave]);
 
+  // Durability of settings on window close. The renderer owns every
+  // settings.json write, and a save still in flight (e.g. a vocab sync's
+  // completion write, issued when the badge flips) dies with the webview —
+  // so the close must be intercepted while the webview is alive:
+  // hold it, flush bounded by a timeout, then destroy. `pagehide` stays a
+  // best-effort fallback for reloads, where interception isn't available;
+  // the startup reconciliations backstop what neither can cover (hard
+  // kills, closing mid-sync while a pass is still running).
+  useEffect(() => {
+    const onHide = () => void flushSave().catch(() => undefined);
+    window.addEventListener("pagehide", onHide);
+    let unlisten: UnlistenFn | undefined;
+    let active = true;
+    void (async () => {
+      if (!("__TAURI_INTERNALS__" in window)) return;
+      try {
+        const off = await getCurrentWindow().onCloseRequested(
+          createCloseFlushHandler({ flush: flushSave, destroy: () => getCurrentWindow().destroy() })
+        );
+        if (!active) off();
+        else unlisten = off;
+      } catch (e) {
+        console.error("[artefact] close-requested flush registration failed:", e);
+      }
+    })();
+    return () => {
+      active = false;
+      window.removeEventListener("pagehide", onHide);
+      if (unlisten) unlisten();
+    };
+  }, [flushSave]);
+
   // Load persisted state beside the binary on first mount.
   useEffect(() => {
     let cancelled = false;
@@ -79,6 +119,38 @@ export default function App() {
       cancelled = true;
     };
   }, []);
+
+  // Update check. The persisted knownLatestVersion answers the question
+  // without the network: when it already exceeds the installed version the
+  // badge comes up directly; only otherwise does the app ask GitHub once. A
+  // found release is dispatched into settings (and scheduled for save) so the
+  // next start skips the check. Failures stay silent — a failed check must
+  // not disturb the UI. Reads through stateRef so it sees the freshly
+  // hydrated settings, not this effect's mount-time snapshot.
+  useEffect(() => {
+    if (!state.loaded || !("__TAURI_INTERNALS__" in window)) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const current = await getVersion();
+        if (cancelled) return;
+        if (updateIsNewer(stateRef.current.settings.knownLatestVersion, current)) {
+          setUpdateAvailable(true);
+          return;
+        }
+        const latest = await checkForUpdate();
+        if (cancelled || !latest) return;
+        dispatch({ type: "PATCH_SETTINGS", patch: (s) => ({ ...s, knownLatestVersion: latest }) });
+        persist.schedule();
+        setUpdateAvailable(true);
+      } catch {
+        // Silent: offline / GitHub unreachable leaves the UI unchanged.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [state.loaded, persist]);
 
   // Rust→frontend pipeline-stage bridge. `ai.rs` emits the artefact-analysis,
   // partition and validation call stages onto "ac-logs" (each call POSTs and
@@ -109,9 +181,8 @@ export default function App() {
     };
   }, []);
 
-  // Apply the shadcn dark theme by toggling the `.dark` class on <html>.
-  // shadcn's tokens resolve through the `.dark` selector rather than the
-  // previous `data-theme` attribute; this keeps theme switching declarative
+  // Apply the shadcn dark theme by toggling the `.dark` class on <html> —
+  // the tokens resolve through it, so theme switching stays declarative
   // (no JS branching on theme when styling components).
   useEffect(() => {
     document.documentElement.classList.toggle("dark", state.darkMode);
@@ -148,9 +219,16 @@ export default function App() {
       {state.screen === "main" ? (
         <MainScreen state={state} actions={actions} convertFileSrc={convertFileSrc} />
       ) : (
-        <SettingsScreen state={state} actions={actions} />
+        <SettingsScreen state={state} actions={actions} updateAvailable={updateAvailable} />
       )}
-      <LogsViewer open={state.logsOpen} onClose={() => actions.setLogsOpen(false)} />
+      <LogsViewer
+        open={state.logsOpen}
+        onClose={() => actions.setLogsOpen(false)}
+        rows={state.results}
+        catalogueProgress={state.catalogueProgress}
+        settings={state.settings}
+        queueRunning={state.queueRunning}
+      />
       {dialog}
     </div>
   );

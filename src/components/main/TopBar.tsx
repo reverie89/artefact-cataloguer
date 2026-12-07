@@ -11,8 +11,10 @@ import type { AppActions } from "../../app/actions";
 import type { AppState } from "../../app/state";
 import { activeProvider, hasProvider } from "../../lib/ai";
 import { useLogErrorCount } from "../../lib/logs";
+import { formatPercent } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
+import { SectionLabel } from "@/components/common/SectionLabel";
 
 interface Props {
   state: AppState;
@@ -22,8 +24,7 @@ interface Props {
 export function TopBar({ state, actions }: Props) {
   const isMain = state.screen === "main";
   const isSettings = state.screen === "settings";
-  const logs = useLogErrorCount();
-  const issues = logs;
+  const issues = useLogErrorCount();
   const providerReady = hasProvider(state.settings);
   const prov = activeProvider(state.settings);
   return (
@@ -32,7 +33,7 @@ export function TopBar({ state, actions }: Props) {
         <>
           <span className="text-xl font-semibold tracking-tight">Artefact Cataloguer</span>
           <Separator orientation="vertical" className="!h-3.5" />
-          <span className="text-muted-foreground text-xs uppercase tracking-[0.1em]">Museum Cataloguing</span>
+          <SectionLabel>Museum Cataloguing</SectionLabel>
         </>
       )}
       {isSettings && (
@@ -46,7 +47,7 @@ export function TopBar({ state, actions }: Props) {
         </>
       )}
       <div className="flex-1" />
-      <div className="flex flex-col justify-center gap-0.5 px-5 text-center">
+      <div className="px-5 text-center">
         {providerReady ? (
           <div className="flex items-center gap-1.5">
             <Zap className="size-3 text-primary" />
@@ -73,7 +74,7 @@ export function TopBar({ state, actions }: Props) {
       <div className="bg-input flex shrink-0 items-center overflow-hidden rounded-md border">
         <Button variant="ghost" size="sm" onClick={actions.zoomOut} className="text-muted-foreground font-sans h-7">A−</Button>
         <span className="text-muted-foreground w-9 min-w-9 select-none text-center text-[13px]">
-          {Math.round(state.zoom * 100)}%
+          {formatPercent(state.zoom)}
         </span>
         <Button variant="ghost" size="sm" onClick={actions.zoomIn} className="text-muted-foreground font-sans h-7">A+</Button>
       </div>

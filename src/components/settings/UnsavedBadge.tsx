@@ -6,5 +6,5 @@ import { Badge } from "@/components/ui/badge";
  *  the same affordance next to its title instead of each inventing its own. */
 export function UnsavedBadge({ dirty }: { dirty: boolean }) {
   if (!dirty) return null;
-  return <Badge variant="secondary" className="font-semibold text-amber-600 dark:text-amber-400">Unsaved</Badge>;
+  return <Badge variant="secondary" className="font-semibold text-warning">Unsaved</Badge>;
 }

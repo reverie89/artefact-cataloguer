@@ -2,9 +2,9 @@
 // own file (not in ConfirmDialog.tsx) so the component file only exports
 // components, per the react-refresh/only-export-components lint rule.
 //
-// One overlay instance per app: the first pending request holds the resolver; a
-// second confirmDelete() while one is open resolves false and is dropped, so a
-// stale resolver can never fire.
+// One overlay instance per hook: the first pending request holds the resolver;
+// a second confirmDelete() while one is open resolves false and is dropped, so
+// a stale resolver can never fire.
 
 import { useCallback, useRef, useState } from "react";
 

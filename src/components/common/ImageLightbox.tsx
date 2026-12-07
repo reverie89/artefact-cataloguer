@@ -1,18 +1,20 @@
 // Full-screen image lightbox launched from the ResultRow thumbnail. The overlay
 // is the shadcn Dialog (Radix) — the established overlay vocabulary (focus-trap,
-// scroll-lock, Esc, backdrop dismiss, per DESIGN_SYSTEM.md §5). Interactive
-// zoom/pan is provided by a from-scratch `useImageZoom` hook (ported from the
-// linkii reference) that owns `{scale, tx, ty}` as plain React state — the
+// scroll-lock, Esc, backdrop dismiss, per the overlays decision in
+// docs/design/decisions.md). Interactive
+// zoom/pan is provided by the `useImageZoom` hook, which owns
+// `{scale, tx, ty}` as plain React state — the
 // source of truth that makes the % readout correct, the image always centered
 // (CSS flexbox + transform-origin: center), and zoom smooth (a transition on
-// the transform). No zoom library is used; owning the transform state directly
+// the transform). No zoom library: owning the transform state directly
 // is simpler and reliable (KISS).
 //
 // The dialog box keeps shadcn's default centering (so it sits in the middle of
 // the app window, not pinned to a corner) and is sized relative to the window
 // (90vw × 90vh). The surround is `bg-background` so it adapts to the active
 // theme (no JS theme branching). The inline `transform` is the sanctioned
-// runtime-computed exception (AGENTS.md inline-styles #1, the dnd-kit precedent).
+// runtime-computed exception (docs/design/system.md's inline-style list, the
+// dnd-kit precedent).
 
 import { RotateCcw, X as XIcon, ZoomIn, ZoomOut } from "lucide-react";
 import { Dialog as DialogPrimitive } from "radix-ui";
@@ -24,7 +26,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { useImageZoom } from "@/hooks/useImageZoom";
-import { cn } from "@/lib/utils";
+import { cn, formatPercent } from "@/lib/utils";
 
 export interface ImageLightboxProps {
   src: string;
@@ -59,8 +61,7 @@ export function ImageLightbox({ src, alt, open, onClose }: ImageLightboxProps) {
   return (
     <Dialog open={open} onOpenChange={(next) => { if (!next) onClose(); }}>
       {/* Keep the standard shadcn centering (the box is centered in the app
-          window, not pinned top-left) and size it relative to the window.
-          A full-bleed overlay was the previous bug — it sat at the corner. */}
+          window, not pinned top-left) and size it relative to the window. */}
       <DialogContent
         showCloseButton={false}
         className="max-w-none h-[90vh] w-[90vw] p-0 gap-0 overflow-hidden"
@@ -126,8 +127,6 @@ interface LightboxToolbarProps {
  *  distinct floating pill regardless of image content behind it. The live scale
  *  is passed in as a primitive — the reactive state source of truth. */
 function LightboxToolbar({ scale, max, zoomIn, zoomOut, reset }: LightboxToolbarProps) {
-  const pct = Math.round(scale * 100);
-
   return (
     <div className="bg-popover text-popover-foreground absolute bottom-4 left-1/2 z-20 flex -translate-x-1/2 items-center gap-0.5 rounded-full border px-1.5 py-1 shadow-lg">
       <Button
@@ -139,7 +138,7 @@ function LightboxToolbar({ scale, max, zoomIn, zoomOut, reset }: LightboxToolbar
       >
         <ZoomOut />
       </Button>
-      <span className="text-muted-foreground min-w-12 text-center text-xs tabular-nums">{pct}%</span>
+      <span className="text-muted-foreground min-w-12 text-center text-xs tabular-nums">{formatPercent(scale)}</span>
       <Button
         variant="ghost"
         size="icon-xs"
